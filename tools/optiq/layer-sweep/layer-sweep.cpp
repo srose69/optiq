@@ -1,0 +1,905 @@
+// layer-wise quantization sweep with a carried residual stream, llama's own quantizers
+//
+// usage: llama-layer-sweep -m model-bf16.gguf -f text.txt -c 512 -ngl 99 --ls-imat imatrix.gguf \
+//            --ls-from 3 --ls-to 4 --ls-chunks 8 --ls-out lsweep [--ls-lambda-a 3e-5] [--ls-lambda-b 1.5e-5] [--ls-refine 2]
+//
+// needs the QS_START / QS_STOP patch in the qwen4exp graph: only the layers from QS_START to QS_STOP are built and
+// the stream that enters the first built layer is written over the hc_init node by the eval callback
+//
+// three streams go through the model layer by layer:
+//   ref  bf16 all along
+//   A    picks made with the size price lambda_a
+//   B    picks made with lambda_b (a lower price favours accuracy over size)
+// for every layer and every tensor of it:
+//   the stream entering the layer runs through the layer with that tensor quantized (the rest stays bf16)
+//   and is compared with the same input through the bf16 layer, so the error is the one this tensor adds
+//   on top of the drift the earlier layers already built up
+// every type of the ladder runs with the imatrix and without it and is scored on the whole ladder, plus the
+// option to keep the tensor in bf16; the first choice per tensor is the minimum of d^2 + lambda * MiB with one
+// lambda for the whole model (errors of independent tensors add in quadrature, a small tensor is cheap to keep
+// precise and gets the bits by itself), d being the rms of the per token relative error per hc stream
+// a background thread quantizes the candidates ahead (tensors and layers, the weights do not depend on the stream),
+// the main thread scores them, several contexts run the chunks in parallel
+// the picks of the layer are then applied together and refined on the real combined layer error: one tensor at
+// a time moves one or two rungs with all the others in place, so a coarse producer that a precise consumer
+// cleans up is found; then the stream moves on, the full model is never run
+#include "arg.h"
+#include "common.h"
+#include "imatrix-loader.h"
+#include "log.h"
+#include "llama.h"
+#include "llama-model.h"
+#include "ggml.h"
+#include "ggml-backend.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <clocale>
+#include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <string>
+#include <thread>
+#include <vector>
+
+struct opts {
+    int         from       = 3;
+    int         to         = 4;
+    int         chunks     = 8;
+    std::string imat;
+    std::string out        = "lsweep";
+    std::string only;
+    bool        exhaustive = false;
+    bool        hc         = false;
+    double      lambda_a   = 3e-5;
+    double      lambda_b   = 1.5e-5;
+    int         refine     = 2;
+    int         nthread    = 0;
+    int         workers    = 4;
+    double      queue_gib  = 8.0;
+};
+
+static void parallel_for(int64_t n, int nthread, const std::function<void(int64_t, int64_t, int)> & fn) {
+    if (nthread <= 1 || n <= 1) {
+        fn(0, n, 0);
+        return;
+    }
+    std::vector<std::thread> th;
+    const int64_t per = (n + nthread - 1) / nthread;
+    for (int t = 0; t < nthread; ++t) {
+        const int64_t b = t * per;
+        const int64_t e = std::min(n, b + per);
+        if (b >= e) {
+            break;
+        }
+        th.emplace_back(fn, b, e, t);
+    }
+    for (auto & x : th) {
+        x.join();
+    }
+}
+
+static double pct(std::vector<double> v, double p) {
+    if (v.empty()) {
+        return NAN;
+    }
+    std::sort(v.begin(), v.end());
+    return v[std::min(v.size() - 1, (size_t) (p * (v.size() - 1) + 0.5))];
+}
+
+struct tens {
+    std::vector<float> d;
+    bool ok = false;
+};
+
+static tens fetch(const ggml_tensor * t) {
+    tens r;
+    r.d.resize(ggml_nelements(t));
+    std::vector<uint8_t> buf;
+    const uint8_t * base = (const uint8_t *) t->data;
+    if (!ggml_backend_buffer_is_host(t->buffer)) {
+        buf.resize(ggml_nbytes(t));
+        ggml_backend_tensor_get(t, buf.data(), 0, buf.size());
+        base = buf.data();
+    }
+    if (t->type == GGML_TYPE_F32 && ggml_is_contiguous(t)) {
+        memcpy(r.d.data(), base, r.d.size() * sizeof(float));
+        r.ok = true;
+        return r;
+    }
+    const auto * tr = ggml_get_type_traits(t->type);
+    int64_t k = 0;
+    for (int64_t i3 = 0; i3 < t->ne[3]; ++i3) {
+        for (int64_t i2 = 0; i2 < t->ne[2]; ++i2) {
+            for (int64_t i1 = 0; i1 < t->ne[1]; ++i1) {
+                const uint8_t * row = base + i1 * t->nb[1] + i2 * t->nb[2] + i3 * t->nb[3];
+                if (t->type == GGML_TYPE_F32) {
+                    for (int64_t i0 = 0; i0 < t->ne[0]; ++i0) {
+                        r.d[k + i0] = *(const float *) (row + i0 * t->nb[0]);
+                    }
+                } else if (tr && tr->to_float && t->nb[0] == ggml_type_size(t->type)) {
+                    tr->to_float(row, &r.d[k], t->ne[0]);
+                } else {
+                    return r;
+                }
+                k += t->ne[0];
+            }
+        }
+    }
+    r.ok = true;
+    return r;
+}
+
+using stream = std::vector<std::vector<float>>;
+
+struct worker {
+    llama_context * ctx = nullptr;
+    const std::vector<float> * inject = nullptr;
+    int  stop     = -1;
+    bool cap_init = false;
+    std::vector<float> out;
+    std::vector<float> init;
+};
+
+struct state {
+    llama_model *   model  = nullptr;
+    common_params * params = nullptr;
+    int  n_ctx   = 512;
+    int  d       = 2048;
+    int  hc      = 4;
+    int  nthread = 1;
+    int  nworker = 4;
+    bool add_bos = true;
+    llama_token bos = 0;
+    std::vector<std::vector<llama_token>> chunks;
+    std::vector<std::unique_ptr<worker>> W;
+};
+
+static bool cb_eval(ggml_tensor * t, bool ask, void * ud) {
+    worker & w = *(worker *) ud;
+    if (!strcmp(t->name, "hc_init")) {
+        if (ask) {
+            return w.inject != nullptr || w.cap_init;
+        }
+        if (w.inject && (size_t) ggml_nbytes(t) == w.inject->size() * sizeof(float)) {
+            ggml_backend_tensor_set(t, w.inject->data(), 0, ggml_nbytes(t));
+        }
+        if (w.cap_init) {
+            w.init = fetch(t).d;
+        }
+        return true;
+    }
+    const char * dash = strrchr(t->name, '-');
+    if (!dash || dash - t->name != 6 || strncmp(t->name, "l_last", 6) != 0) {
+        return false;
+    }
+    char * end = nullptr;
+    const long il = strtol(dash + 1, &end, 10);
+    if (*end != '\0' || il != w.stop) {
+        return false;
+    }
+    if (ask) {
+        return true;
+    }
+    w.out = fetch(t).d;
+    return false;
+}
+
+static void new_ctxs(state & S, int start, int stop) {
+    for (auto & w : S.W) {
+        if (w->ctx) {
+            llama_free(w->ctx);
+            w->ctx = nullptr;
+        }
+    }
+    S.W.clear();
+    setenv("QS_START", std::to_string(start).c_str(), 1);
+    setenv("QS_STOP", std::to_string(stop).c_str(), 1);
+    for (int i = 0; i < S.nworker; ++i) {
+        auto w = std::make_unique<worker>();
+        w->stop = stop;
+        llama_context_params cp = common_context_params_to_llama(*S.params);
+        cp.cb_eval_user_data = w.get();
+        w->ctx = llama_init_from_model(S.model, cp);
+        if (!w->ctx) {
+            LOG_ERR("failed to create context %d\n", i);
+            exit(1);
+        }
+        S.W.push_back(std::move(w));
+    }
+}
+
+static bool run_chunk(state & S, worker & w, int c, const std::vector<float> * in, std::vector<float> & out) {
+    std::vector<llama_token> chunk;
+    if (S.add_bos) {
+        chunk.push_back(S.bos);
+    }
+    chunk.insert(chunk.end(), S.chunks[c].begin(), S.chunks[c].end());
+    w.inject = in;
+    w.out.clear();
+    llama_memory_clear(llama_get_memory(w.ctx), true);
+    common_batch batch = common_batch_get_one(w.ctx, chunk);
+    for (int i = 0; i < batch.size(); ++i) {
+        batch.set_output(i, true);
+    }
+    llama_process(w.ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+    w.inject = nullptr;
+    if (w.out.empty()) {
+        return false;
+    }
+    out = std::move(w.out);
+    w.out.clear();
+    return true;
+}
+
+static void run_all(state & S, const stream * in, stream & out) {
+    const int n = (int) S.chunks.size();
+    out.assign(n, {});
+    std::atomic<int> next{0};
+    std::atomic<bool> fail{false};
+    std::vector<std::thread> th;
+    for (int w = 0; w < (int) S.W.size(); ++w) {
+        th.emplace_back([&, w]() {
+            for (;;) {
+                const int c = next++;
+                if (c >= n) {
+                    break;
+                }
+                if (!run_chunk(S, *S.W[w], c, in ? &(*in)[c] : nullptr, out[c])) {
+                    fail = true;
+                }
+            }
+        });
+    }
+    for (auto & x : th) {
+        x.join();
+    }
+    if (fail) {
+        LOG_ERR("a chunk produced no output\n");
+        exit(1);
+    }
+}
+
+struct dres {
+    double rms = NAN, mean = NAN, p99 = NAN;
+};
+
+// per token and per hc stream relative error, the first token of a chunk is skipped
+static dres rel_error(const state & S, const stream & q, const stream & b) {
+    const int64_t d = S.d, hc = S.hc;
+    std::vector<std::vector<float>> per(q.size());
+    parallel_for((int64_t) q.size(), (int) q.size(), [&](int64_t c0, int64_t c1, int) {
+        for (int64_t c = c0; c < c1; ++c) {
+            const int64_t nt = (int64_t) b[c].size() / (d * hc);
+            per[c].reserve((nt - 1) * hc);
+            for (int64_t t = 1; t < nt; ++t) {
+                for (int64_t s = 0; s < hc; ++s) {
+                    const float * xq = &q[c][(t * hc + s) * d];
+                    const float * xb = &b[c][(t * hc + s) * d];
+                    float e2 = 0.f, n2 = 0.f;
+                    for (int64_t i = 0; i < d; ++i) {
+                        const float df = xb[i] - xq[i];
+                        e2 += df * df;
+                        n2 += xb[i] * xb[i];
+                    }
+                    per[c].push_back(std::sqrt(e2 / (n2 + 1e-30f)));
+                }
+            }
+        }
+    });
+    std::vector<double> rels;
+    for (auto & v : per) {
+        rels.insert(rels.end(), v.begin(), v.end());
+    }
+    dres r;
+    double m = 0, m2 = 0;
+    for (double x : rels) {
+        m += x;
+        m2 += x * x;
+    }
+    r.mean = m / rels.size();
+    r.rms  = std::sqrt(m2 / rels.size());
+    r.p99  = pct(rels, 0.99);
+    return r;
+}
+
+static void quantize_tensor(const float * f32, const ggml_tensor * t, ggml_type type, const float * imat, int nthread, std::vector<uint8_t> & dst) {
+    const int64_t ne0 = t->ne[0], ne1 = t->ne[1], nex = t->ne[2] * t->ne[3];
+    const size_t rsz = ggml_row_size(type, ne0);
+    dst.resize(rsz * ne1 * nex);
+    ggml_quantize_init(type);
+    const int64_t chunk_rows = std::max<int64_t>(1, (1 << 18) / ne0);
+    const int64_t per_slice  = (ne1 + chunk_rows - 1) / chunk_rows;
+    const int64_t n_tasks    = per_slice * nex;
+    std::atomic<int64_t> next{0};
+    auto worker = [&]() {
+        for (;;) {
+            const int64_t k = next++;
+            if (k >= n_tasks) {
+                break;
+            }
+            const int64_t e   = k / per_slice;
+            const int64_t r0  = (k % per_slice) * chunk_rows;
+            const int64_t nr  = std::min(chunk_rows, ne1 - r0);
+            const int64_t row = e * ne1 + r0;
+            ggml_quantize_chunk(type, f32 + row * ne0, dst.data() + row * rsz, 0, nr, ne0, imat ? imat + e * ne0 : nullptr);
+        }
+    };
+    std::vector<std::thread> th;
+    for (int i = 0; i < nthread; ++i) {
+        th.emplace_back(worker);
+    }
+    for (auto & x : th) {
+        x.join();
+    }
+}
+
+static double weight_error(const float * f32, const ggml_tensor * t, ggml_type type, const std::vector<uint8_t> & q, int nthread) {
+    const int64_t ne0 = t->ne[0], nrows = t->ne[1] * t->ne[2] * t->ne[3];
+    const size_t rsz = ggml_row_size(type, ne0);
+    const auto * tr = ggml_get_type_traits(type);
+    std::vector<std::pair<double, double>> acc(nthread, {0.0, 0.0});
+    parallel_for(nrows, nthread, [&](int64_t b, int64_t e, int tid) {
+        std::vector<float> tmp(ne0);
+        for (int64_t row = b; row < e; ++row) {
+            tr->to_float(q.data() + row * rsz, tmp.data(), ne0);
+            const float * w = f32 + row * ne0;
+            for (int64_t i = 0; i < ne0; ++i) {
+                const double dd = (double) w[i] - tmp[i];
+                acc[tid].first += dd * dd;
+                acc[tid].second += (double) w[i] * w[i];
+            }
+        }
+    });
+    double a = 0, b = 0;
+    for (auto & p : acc) {
+        a += p.first;
+        b += p.second;
+    }
+    return std::sqrt(a / (b + 1e-30));
+}
+
+static double bpw_of(ggml_type t) {
+    return (double) ggml_type_size(t) * 8.0 / ggml_blck_size(t);
+}
+
+static int golden(int n, const std::function<double(int)> & J) {
+    const double phi = (std::sqrt(5.0) - 1.0) / 2.0;
+    int a = 0, b = n - 1;
+    while (b - a > 3) {
+        const int d = (int) std::lround(phi * (b - a));
+        const int c1 = b - d, c2 = a + d;
+        if (J(c1) <= J(c2)) {
+            b = c2;
+        } else {
+            a = c1;
+        }
+    }
+    int best = a;
+    double bj = J(a);
+    for (int i = a + 1; i <= b; ++i) {
+        const double j = J(i);
+        if (j < bj) {
+            bj = j;
+            best = i;
+        }
+    }
+    return best;
+}
+
+struct pick {
+    ggml_tensor *        t = nullptr;
+    std::string          kind;
+    ggml_type            type = GGML_TYPE_COUNT;
+    bool                 imat = false;
+    double               bytes = 0;
+    double               d = NAN;
+    std::vector<uint8_t> q;
+};
+
+static void set_quant(ggml_tensor * t, ggml_type type, const std::vector<uint8_t> & q) {
+    t->type  = type;
+    t->nb[0] = ggml_type_size(type);
+    t->nb[1] = ggml_row_size(type, t->ne[0]);
+    t->nb[2] = t->nb[1] * t->ne[1];
+    t->nb[3] = t->nb[2] * t->ne[2];
+    ggml_backend_tensor_set(t, q.data(), 0, q.size());
+}
+
+struct orig_state {
+    ggml_type type;
+    size_t nb[4];
+    std::vector<uint8_t> raw;
+};
+
+static void restore(ggml_tensor * t, const orig_state & o) {
+    t->type = o.type;
+    for (int i = 0; i < 4; ++i) {
+        t->nb[i] = o.nb[i];
+    }
+    ggml_backend_tensor_set(t, o.raw.data(), 0, o.raw.size());
+}
+
+int main(int argc, char ** argv) {
+    std::setlocale(LC_NUMERIC, "C");
+    setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1);
+
+    opts O;
+    std::vector<char *> args;
+    for (int i = 0; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--ls-from" && i + 1 < argc) {
+            O.from = atoi(argv[++i]);
+        } else if (a == "--ls-to" && i + 1 < argc) {
+            O.to = atoi(argv[++i]);
+        } else if (a == "--ls-chunks" && i + 1 < argc) {
+            O.chunks = atoi(argv[++i]);
+        } else if (a == "--ls-imat" && i + 1 < argc) {
+            O.imat = argv[++i];
+        } else if (a == "--ls-out" && i + 1 < argc) {
+            O.out = argv[++i];
+        } else if (a == "--ls-only" && i + 1 < argc) {
+            O.only = argv[++i];
+        } else if (a == "--ls-lambda-a" && i + 1 < argc) {
+            O.lambda_a = atof(argv[++i]);
+        } else if (a == "--ls-lambda-b" && i + 1 < argc) {
+            O.lambda_b = atof(argv[++i]);
+        } else if (a == "--ls-refine" && i + 1 < argc) {
+            O.refine = atoi(argv[++i]);
+        } else if (a == "--ls-threads" && i + 1 < argc) {
+            O.nthread = atoi(argv[++i]);
+        } else if (a == "--ls-workers" && i + 1 < argc) {
+            O.workers = atoi(argv[++i]);
+        } else if (a == "--ls-queue-gib" && i + 1 < argc) {
+            O.queue_gib = atof(argv[++i]);
+        } else if (a == "--ls-exhaustive") {
+            O.exhaustive = true;
+        } else if (a == "--ls-hc") {
+            O.hc = true;
+        } else {
+            args.push_back(argv[i]);
+        }
+    }
+
+    common_params params;
+    common_init();
+    if (!common_params_parse((int) args.size(), args.data(), params, LLAMA_EXAMPLE_COMMON)) {
+        return 1;
+    }
+    if (params.n_ctx <= 0) {
+        params.n_ctx = 512;
+    }
+    params.n_batch = params.n_ubatch = params.n_ctx;
+
+    state S;
+    S.params  = &params;
+    S.n_ctx   = params.n_ctx;
+    S.nworker = std::max(1, O.workers);
+    S.nthread = O.nthread > 0 ? O.nthread : (int) std::max(1u, std::thread::hardware_concurrency());
+    params.warmup = false;
+
+    setenv("QS_START", "0", 1);
+    setenv("QS_STOP", "-1", 1);
+    llama_backend_init();
+    // the model comes from the common loader, its own context is freed at once, the workers make theirs
+    worker w0;
+    params.cb_eval = cb_eval;
+    params.cb_eval_user_data = &w0;
+    auto init = common_init_from_params(params);
+    S.model = init->model();
+    if (!S.model || !init->context()) {
+        LOG_ERR("failed to init\n");
+        return 1;
+    }
+    S.d = llama_model_n_embd(S.model);
+    const llama_vocab * vocab = llama_model_get_vocab(S.model);
+    S.add_bos = llama_vocab_get_add_bos(vocab);
+    S.bos     = llama_vocab_bos(vocab);
+
+    std::vector<llama_token> tokens = common_tokenize(init->context(), params.prompt, false, true);
+    const int per = S.n_ctx - (S.add_bos ? 1 : 0);
+    const int n_chunk = std::min(O.chunks, (int) (tokens.size() / per));
+    for (int c = 0; c < n_chunk; ++c) {
+        S.chunks.emplace_back(tokens.begin() + (size_t) c * per, tokens.begin() + (size_t) (c + 1) * per);
+    }
+    LOG_INF("%d chunks of %d, layers %d..%d, %d threads, %d workers\n", n_chunk, S.n_ctx, O.from, O.to, S.nthread, S.nworker);
+
+    common_imatrix imx;
+    const bool have_imat = !O.imat.empty() && common_imatrix_load(O.imat, imx);
+
+    std::map<std::string, ggml_tensor *> tmap;
+    for (const auto & kv : llama_internal_get_tensor_map(S.model)) {
+        tmap[kv.first] = kv.second;
+    }
+
+    std::vector<std::string> kinds = {"attn_q", "attn_k", "attn_v", "attn_output", "attn_qkv_gate", "ssm_out",
+            "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp"};
+    if (O.hc) {
+        for (const char * k : {"hc_attn_down_inject", "hc_attn_up", "hc_ffn_down_inject", "hc_ffn_up"}) {
+            kinds.push_back(k);
+        }
+    }
+    const ggml_type ladder_all[] = {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_Q2_K,
+            GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_Q3_K, GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0};
+
+    // ---- the quantizing side: one candidate at a time, all threads, as far ahead as the queue allows
+    struct tjob {
+        std::string kind;
+        ggml_tensor * t = nullptr;
+        orig_state o;
+    };
+    struct cand {
+        std::shared_ptr<tjob> job;
+        int variant = 0;
+        ggml_type type = GGML_TYPE_COUNT;
+        std::vector<uint8_t> q;
+        double werr = NAN, qsecs = 0, bytes = 0, bpw = 0;
+        bool last = false;
+        bool layer_end = false;
+    };
+    std::mutex mu;
+    std::condition_variable cv_push, cv_pop;
+    std::deque<cand> queue;
+    size_t queue_bytes = 0;
+    const size_t queue_cap = (size_t) (O.queue_gib * 1073741824.0);
+
+    auto push = [&](cand && c) {
+        std::unique_lock<std::mutex> lk(mu);
+        cv_push.wait(lk, [&] { return queue.empty() || queue_bytes + c.q.size() <= queue_cap; });
+        queue_bytes += c.q.size();
+        queue.push_back(std::move(c));
+        cv_pop.notify_one();
+    };
+    auto pop = [&]() {
+        std::unique_lock<std::mutex> lk(mu);
+        cv_pop.wait(lk, [&] { return !queue.empty(); });
+        cand c = std::move(queue.front());
+        queue.pop_front();
+        queue_bytes -= c.q.size();
+        cv_push.notify_one();
+        return c;
+    };
+
+    std::thread producer([&]() {
+        for (int L = O.from; L <= O.to; ++L) {
+            for (const std::string & kind : kinds) {
+                const std::string name = "blk." + std::to_string(L) + "." + kind + ".weight";
+                if (!O.only.empty() && name.find(O.only) == std::string::npos) {
+                    continue;
+                }
+                auto it = tmap.find(name);
+                if (it == tmap.end()) {
+                    continue;
+                }
+                ggml_tensor * t = it->second;
+                if (t->type != GGML_TYPE_BF16 && t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_F32) {
+                    continue;
+                }
+                auto job = std::make_shared<tjob>();
+                job->kind = kind;
+                job->t    = t;
+                job->o.type = t->type;
+                for (int i = 0; i < 4; ++i) {
+                    job->o.nb[i] = t->nb[i];
+                }
+                job->o.raw.resize(ggml_nbytes(t));
+                ggml_backend_tensor_get(t, job->o.raw.data(), 0, job->o.raw.size());
+                tens f = fetch(t);
+                if (!f.ok) {
+                    continue;
+                }
+                std::vector<float> imat_vals;
+                const float * imat = nullptr;
+                if (have_imat && imx.entries.count(name)) {
+                    const auto & en = imx.entries[name];
+                    const int64_t ne0 = t->ne[0];
+                    if (!en.counts.empty() && (int64_t) en.sums.size() == ne0 * (int64_t) en.counts.size() &&
+                            (int64_t) en.sums.size() == ne0 * t->ne[2] * t->ne[3]) {
+                        imat_vals.resize(en.sums.size());
+                        for (size_t j = 0; j < en.counts.size(); ++j) {
+                            for (int64_t i = 0; i < ne0; ++i) {
+                                imat_vals[j * ne0 + i] = en.counts[j] > 0 ? en.sums[j * ne0 + i] / (float) en.counts[j] : 1.0f;
+                            }
+                        }
+                        imat = imat_vals.data();
+                    }
+                }
+                std::vector<std::pair<int, ggml_type>> list;
+                for (int variant = 0; variant < 2; ++variant) {
+                    if ((variant == 0) != (imat != nullptr)) {
+                        continue;
+                    }
+                    for (ggml_type ty : ladder_all) {
+                        if (t->ne[0] % ggml_blck_size(ty) != 0) {
+                            continue;
+                        }
+                        if (variant == 1 && ggml_quantize_requires_imatrix(ty)) {
+                            continue;
+                        }
+                        list.push_back({variant, ty});
+                    }
+                }
+                for (size_t k = 0; k < list.size(); ++k) {
+                    cand c;
+                    c.job     = job;
+                    c.variant = list[k].first;
+                    c.type    = list[k].second;
+                    c.bpw     = bpw_of(c.type);
+                    c.bytes   = (double) ggml_row_size(c.type, t->ne[0]) * (double) (ggml_nelements(t) / t->ne[0]);
+                    const auto t0 = std::chrono::steady_clock::now();
+                    quantize_tensor(f.d.data(), t, c.type, c.variant == 0 ? imat : nullptr, S.nthread, c.q);
+                    c.qsecs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    c.werr  = weight_error(f.d.data(), t, c.type, c.q, S.nthread);
+                    c.last  = false;
+                    push(std::move(c));
+                }
+                // variant 2: the tensor stays as it is
+                cand kc;
+                kc.job     = job;
+                kc.variant = 2;
+                kc.type    = job->o.type;
+                kc.bpw     = bpw_of(job->o.type);
+                kc.bytes   = (double) job->o.raw.size();
+                kc.werr    = 0.0;
+                kc.last    = true;
+                push(std::move(kc));
+            }
+            cand e;
+            e.layer_end = true;
+            e.bytes = L;
+            push(std::move(e));
+        }
+    });
+
+    // ---- the streams
+    const size_t n = S.chunks.size();
+    stream Xref, XA, XB;
+    if (O.from == 0) {
+        new_ctxs(S, 0, 0);
+        S.W[0]->cap_init = true;
+        Xref.assign(n, {});
+        std::vector<float> dummy;
+        for (size_t c = 0; c < n; ++c) {
+            run_chunk(S, *S.W[0], (int) c, nullptr, dummy);
+            Xref[c] = S.W[0]->init;
+        }
+    } else {
+        new_ctxs(S, 0, O.from - 1);
+        run_all(S, nullptr, Xref);
+    }
+    XA = Xref;
+    XB = Xref;
+
+    FILE * fcsv = fopen((O.out + ".csv").c_str(), "w");
+    fprintf(fcsv, "layer,tensor,stream,variant,type,bpw,bytes,d_rms,d_mean,d_p99,werr,quant_s,additive_pick,final\n");
+    FILE * fr[2] = {fopen((O.out + ".recipe_a.txt").c_str(), "w"), fopen((O.out + ".recipe_b.txt").c_str(), "w")};
+    FILE * fp[2] = {fopen((O.out + ".plain_a.txt").c_str(), "w"), fopen((O.out + ".plain_b.txt").c_str(), "w")};
+    double tot_bf16 = 0, tot[2] = {0, 0};
+
+    struct entry {
+        int variant = 0;
+        ggml_type type = GGML_TYPE_COUNT;
+        double bytes = 0, bpw = 0, werr = NAN, qsecs = 0;
+        dres r[2];
+        std::vector<uint8_t> q;
+    };
+
+    for (int L = O.from; L <= O.to; ++L) {
+        const auto tl0 = std::chrono::steady_clock::now();
+        new_ctxs(S, L, L);
+
+        stream Xref_out, ybA, ybB;
+        run_all(S, &Xref, Xref_out);
+        run_all(S, &XA, ybA);
+        run_all(S, &XB, ybB);
+        {
+            const dres dA = rel_error(S, ybA, Xref_out), dB = rel_error(S, ybB, Xref_out);
+            LOG_INF("layer %d: drift entering, bf16 layer on the A/B stream vs ref: A %.4f  B %.4f\n", L, dA.rms, dB.rms);
+        }
+        stream * in[2] = {&XA, &XB};
+        stream * yb[2] = {&ybA, &ybB};
+        const double lambda[2] = {O.lambda_a, O.lambda_b};
+
+        std::map<std::string, std::vector<entry>> curves;
+        std::map<std::string, std::shared_ptr<tjob>> jobs;
+        double wait_s = 0, eval_s = 0;
+        for (;;) {
+            const auto tw = std::chrono::steady_clock::now();
+            cand c = pop();
+            wait_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw).count();
+            if (c.layer_end) {
+                break;
+            }
+            const auto te = std::chrono::steady_clock::now();
+            ggml_tensor * t = c.job->t;
+            if (c.variant != 2) {
+                set_quant(t, c.type, c.q);
+            }
+            entry e;
+            e.variant = c.variant;
+            e.type    = c.type;
+            e.bytes   = c.bytes;
+            e.bpw     = c.bpw;
+            e.werr    = c.werr;
+            e.qsecs   = c.qsecs;
+            for (int si = 0; si < 2; ++si) {
+                if (c.variant == 2) {
+                    e.r[si].rms = e.r[si].mean = e.r[si].p99 = 0.0;
+                    continue;
+                }
+                stream yq;
+                run_all(S, in[si], yq);
+                e.r[si] = rel_error(S, yq, *yb[si]);
+            }
+            e.q = std::move(c.q);
+            curves[c.job->kind].push_back(std::move(e));
+            jobs[c.job->kind] = c.job;
+            if (c.last) {
+                restore(t, c.job->o);
+            }
+            eval_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - te).count();
+        }
+
+        // ---- first picks from the additive model, then a joint refinement on the real layer error
+        struct tsel {
+            std::string kind;
+            ggml_tensor * t = nullptr;
+            std::vector<entry> * es = nullptr;
+            std::vector<int> ord;
+            int cur = 0, cur0 = 0;
+        };
+        std::vector<tsel> sel[2];
+        stream Xout[2];
+        for (auto & kv : curves) {
+            tot_bf16 += (double) jobs[kv.first]->o.raw.size();
+        }
+        for (int si = 0; si < 2; ++si) {
+            for (auto & kv : curves) {
+                tsel ts;
+                ts.kind = kv.first;
+                ts.t    = jobs[kv.first]->t;
+                ts.es   = &kv.second;
+                for (int i = 0; i < (int) kv.second.size(); ++i) {
+                    ts.ord.push_back(i);
+                }
+                std::stable_sort(ts.ord.begin(), ts.ord.end(), [&](int a, int b) { return kv.second[a].bytes < kv.second[b].bytes; });
+                double bj = 1e30;
+                for (int pos = 0; pos < (int) ts.ord.size(); ++pos) {
+                    const entry & x = kv.second[ts.ord[pos]];
+                    const double j = x.r[si].rms * x.r[si].rms + lambda[si] * x.bytes / 1048576.0;
+                    if (j < bj) {
+                        bj = j;
+                        ts.cur = pos;
+                    }
+                }
+                ts.cur0 = ts.cur;
+                sel[si].push_back(std::move(ts));
+            }
+
+            auto setsel = [&](tsel & ts, int pos) {
+                const entry & x = (*ts.es)[ts.ord[pos]];
+                if (x.variant == 2) {
+                    restore(ts.t, jobs[ts.kind]->o);
+                } else {
+                    set_quant(ts.t, x.type, x.q);
+                }
+            };
+            auto total_mib = [&]() {
+                double b = 0;
+                for (auto & ts : sel[si]) {
+                    b += (*ts.es)[ts.ord[ts.cur]].bytes;
+                }
+                return b / 1048576.0;
+            };
+
+            for (auto & ts : sel[si]) {
+                setsel(ts, ts.cur);
+            }
+            stream out;
+            run_all(S, in[si], out);
+            dres dc = rel_error(S, out, *yb[si]);
+            double Jcur = dc.rms * dc.rms + lambda[si] * total_mib();
+            const double J0 = Jcur, d0 = dc.rms, mib0 = total_mib();
+            int n_trials = 0, n_moves = 0;
+            for (int pass = 0; pass < O.refine; ++pass) {
+                bool improved = false;
+                std::vector<int> idx(sel[si].size());
+                for (size_t i = 0; i < idx.size(); ++i) {
+                    idx[i] = (int) i;
+                }
+                std::sort(idx.begin(), idx.end(), [&](int a, int b) {
+                    return (*sel[si][a].es)[sel[si][a].ord[sel[si][a].cur]].bytes > (*sel[si][b].es)[sel[si][b].ord[sel[si][b].cur]].bytes;
+                });
+                for (int ti : idx) {
+                    tsel & ts = sel[si][ti];
+                    for (int dpos : {-2, -1, 1, 2}) {
+                        const int np = ts.cur + dpos;
+                        if (np < 0 || np >= (int) ts.ord.size()) {
+                            continue;
+                        }
+                        const int prev = ts.cur;
+                        setsel(ts, np);
+                        ts.cur = np;
+                        stream o2;
+                        run_all(S, in[si], o2);
+                        const dres d2 = rel_error(S, o2, *yb[si]);
+                        const double Jt = d2.rms * d2.rms + lambda[si] * total_mib();
+                        ++n_trials;
+                        if (Jt < Jcur - 1e-12) {
+                            Jcur = Jt;
+                            dc   = d2;
+                            out  = std::move(o2);
+                            improved = true;
+                            ++n_moves;
+                            break;
+                        }
+                        ts.cur = prev;
+                        setsel(ts, prev);
+                    }
+                }
+                if (!improved) {
+                    break;
+                }
+            }
+            for (auto & ts : sel[si]) {
+                restore(ts.t, jobs[ts.kind]->o);
+            }
+
+            double bytes = 0;
+            for (auto & ts : sel[si]) {
+                const entry & x = (*ts.es)[ts.ord[ts.cur]];
+                bytes += x.bytes;
+                fprintf(fr[si], "blk\\.%d\\.%s=%s\n", L, ts.kind.c_str(), ggml_type_name(x.type));
+                if (x.variant == 1) {
+                    fprintf(fp[si], "blk.%d.%s.weight\n", L, ts.kind.c_str());
+                }
+                const entry & x0 = (*ts.es)[ts.ord[ts.cur0]];
+                LOG_INF("  %c  L%-2d %-14s -> %-8s %-5s %7.1f MiB  d %.4f%s\n", si == 0 ? 'A' : 'B', L, ts.kind.c_str(), ggml_type_name(x.type),
+                        x.variant == 0 ? "imat" : (x.variant == 1 ? "plain" : "keep"), x.bytes / 1048576.0, x.r[si].rms,
+                        ts.cur != ts.cur0 ? (std::string("   (additive pick was ") + ggml_type_name(x0.type) + (x0.variant == 0 ? " imat" : (x0.variant == 1 ? " plain" : " keep")) + ")").c_str() : "");
+            }
+            for (auto & ts : sel[si]) {
+                for (int pos = 0; pos < (int) ts.ord.size(); ++pos) {
+                    const entry & x = (*ts.es)[ts.ord[pos]];
+                    fprintf(fcsv, "%d,%s,%c,%s,%s,%.4f,%.0f,%.6g,%.6g,%.6g,%.6g,%.2f,%d,%d\n", L, ts.kind.c_str(), si == 0 ? 'A' : 'B',
+                            x.variant == 0 ? "imat" : (x.variant == 1 ? "plain" : "keep"), ggml_type_name(x.type), x.bpw, x.bytes, x.r[si].rms,
+                            x.r[si].mean, x.r[si].p99, x.werr, x.qsecs, pos == ts.cur0, pos == ts.cur);
+                }
+            }
+            fflush(fcsv);
+            fflush(fr[si]);
+            fflush(fp[si]);
+            tot[si] += bytes;
+            const dres drift = rel_error(S, out, Xref_out);
+            printf("layer %d stream %c: %.1f MiB, combined local error %.4f (additive picks %.4f at %.1f MiB), drift vs ref %.4f, refinement %d moves in %d trials, J %.5f -> %.5f\n",
+                    L, si == 0 ? 'A' : 'B', bytes / 1048576.0, dc.rms, d0, mib0, drift.rms, n_moves, n_trials, J0, Jcur);
+            fflush(stdout);
+            Xout[si] = std::move(out);
+        }
+        XA = std::move(Xout[0]);
+        XB = std::move(Xout[1]);
+        Xref = std::move(Xref_out);
+        printf("layer %d done in %.1f s (waiting for the quantizer %.1f s, scoring %.1f s)\n", L,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - tl0).count(), wait_s, eval_s);
+        fflush(stdout);
+    }
+    producer.join();
+    fclose(fcsv);
+    for (int si = 0; si < 2; ++si) {
+        fclose(fr[si]);
+        fclose(fp[si]);
+    }
+    printf("\ntensors covered: bf16 %.1f MiB, stream A %.1f MiB (x%.3f), stream B %.1f MiB (x%.3f)\n", tot_bf16 / 1048576.0,
+            tot[0] / 1048576.0, tot[0] / (tot_bf16 + 1e-30), tot[1] / 1048576.0, tot[1] / (tot_bf16 + 1e-30));
+    printf("wrote %s.csv, .recipe_a/.recipe_b (tensor-type file lines), .plain_a/.plain_b (tensors to quantize without the imatrix)\n", O.out.c_str());
+    llama_backend_free();
+    return 0;
+}
