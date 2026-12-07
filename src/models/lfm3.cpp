@@ -1,4 +1,5 @@
 #include "models.h"
+#include "optiq-cut.h"
 #include "../llama-memory-hybrid-iswa.h"
 
 void llama_model_lfm3::load_arch_hparams(llama_model_loader & ml) {
@@ -148,7 +149,10 @@ llama_model_lfm3::graph<decision>::graph(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    for (int il = 0; il < n_layer; ++il) {
+    const optiq_cut cut = optiq_cut::from_env();
+    cur = cut.enter(ctx0, cur);
+
+    for (int il = cut.first; il < cut.end(n_layer); ++il) {
         res->t_layer_inp[il] = cur;
 
         auto * prev_cur = cur;
@@ -195,6 +199,9 @@ llama_model_lfm3::graph<decision>::graph(const llm_graph_params & params) :
 
         cur = build_cvec(cur, il);
         cb(cur, "l_out", il);
+    }
+    if (cut.leave(gf, res, cur)) {
+        return;
     }
 
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
