@@ -3402,6 +3402,32 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     // flag for --dry-run
     bool will_require_imatrix = false;
 
+    // OptiQ: the tensors optiq-layer quantized and their types (<optiq_dir>/optiq.yaml); the rows decide, also where the vanilla
+    // rules would fall back to another type (a row width that is not a whole number of blocks)
+    std::map<std::string, ggml_type> optiq_types;
+    if (params->optiq_dir) {
+        std::ifstream rf(std::string(params->optiq_dir) + "/optiq.yaml");
+        std::string line;
+        auto field = [](const std::string & l, const char * key) {
+            const size_t a = l.find(key);
+            if (a == std::string::npos) { return std::string(); }
+            size_t b = a + strlen(key);
+            const size_t e = l.find_first_of(",}", b);
+            std::string v = l.substr(b, e == std::string::npos ? std::string::npos : e - b);
+            v.erase(0, v.find_first_not_of(" "));
+            v.erase(v.find_last_not_of(" \r") + 1);
+            return v;
+        };
+        while (std::getline(rf, line)) {
+            const std::string name = field(line, "name:"), type = field(line, "type:");
+            if (name.empty() || type.empty()) { continue; }
+            for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+                if (ggml_type_name((ggml_type) t) && type == ggml_type_name((ggml_type) t)) { optiq_types[name] = (ggml_type) t; break; }
+            }
+        }
+        LLAMA_LOG_INFO("%s: %zu tensors from the OptiQ recipe %s/optiq.yaml\n", __func__, optiq_types.size(), params->optiq_dir);
+    }
+
     // preliminary iteration over all weights
     for (size_t i = 0; i < tensors.size(); ++i) {
         const auto * it = tensors[i];
@@ -3416,7 +3442,9 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         if (metadata[i].allows_quantization) { metadata[i].target_type = llama_tensor_get_type(qs, params, tensor, default_type, metadata[i]); }
         else { metadata[i].target_type = tensor->type; }
 
-        if (metadata[i].allows_quantization && unused_kv_tensors.count(metadata[i].name)) {
+        if (const auto ot = optiq_types.find(metadata[i].name); ot != optiq_types.end()) {
+            metadata[i].target_type = ot->second;
+        } else if (metadata[i].allows_quantization && unused_kv_tensors.count(metadata[i].name)) {
             metadata[i].target_type = tensor_type_fallback(qs, tensor, GGML_TYPE_Q4_0);
             LLAMA_LOG_INFO("%s: unused tensor (%s shares an earlier layer's kv cache) - converting to %s\n",
                 __func__, metadata[i].name.c_str(), ggml_type_name(metadata[i].target_type));
@@ -3442,6 +3470,28 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 throw std::runtime_error("this quantization requires an imatrix!");
             }
         }
+    }
+
+    // the recipe: the type and the method of every tensor, as YAML (read back by --recipe and by optiq-layer --ol-recipe)
+    if (params->recipe_out) {
+        std::ofstream rf(params->recipe_out);
+        if (!rf) { throw std::runtime_error(format("cannot write the recipe %s", params->recipe_out)); }
+        rf << "# OptiQ recipe: the type and the method of every tensor (method: optiq = the OptiQ search, K types only;\n"
+           << "# plain = ggml quantization; keep = the tensor stays as it is)\n"
+           << "version: 1\ndefault_type: " << ggml_type_name(default_type) << "\ntensors:\n";
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            const ggml_tensor * t = tensors[i]->tensor;
+            const ggml_type tt = metadata[i].target_type;
+            const bool is_k = tt == GGML_TYPE_Q2_K || tt == GGML_TYPE_Q3_K || tt == GGML_TYPE_Q4_K || tt == GGML_TYPE_Q5_K || tt == GGML_TYPE_Q6_K ||
+                              tt == GGML_TYPE_Q4_0 || tt == GGML_TYPE_Q4_1 || tt == GGML_TYPE_Q5_0 || tt == GGML_TYPE_Q5_1 || tt == GGML_TYPE_Q8_0;   // what OptiQ searches
+            const bool quantizes = tt != t->type;
+            const bool eligible = is_k && ggml_n_dims(t) >= 2 && strncmp(t->name, "blk.", 4) == 0;      // the weights of the layers
+            const char * method = !quantizes ? "keep" : (eligible ? "optiq" : "plain");
+            rf << "  - {name: " << t->name << ", type: " << ggml_type_name(tt) << ", method: " << method << ", shape: ";
+            for (int d = 0; d < ggml_n_dims(t); ++d) { rf << (d ? "x" : "") << t->ne[d]; }
+            rf << "}\n";
+        }
+        LLAMA_LOG_INFO("%s: recipe written to %s\n", __func__, params->recipe_out);
     }
 
     // report missing imatrix coverage early
@@ -3630,6 +3680,23 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         // If we've decided to quantize to the same type the tensor is already in then there's nothing to do.
         bool quantize = cur_type != new_type;
 
+        // OptiQ: the rows of this tensor were searched by optiq-layer, they are written as they are
+        std::ifstream optiq_rows;
+        int64_t optiq_ne0 = 0;
+        if (params->optiq_dir && quantize && !params->dry_run) {
+            optiq_rows.open(std::string(params->optiq_dir) + "/" + ggml_get_name(tensor) + ".q", std::ios::binary | std::ios::ate);
+            if (optiq_rows) {
+                const int64_t blck = ggml_blck_size(new_type);
+                optiq_ne0 = (tensor->ne[0] + blck - 1) / blck * blck;      // the rows may be padded with zero channels to whole blocks
+                const size_t expect = (size_t) ggml_nrows(tensor) * ggml_row_size(new_type, optiq_ne0);
+                if ((size_t) optiq_rows.tellg() != expect) {
+                    throw std::runtime_error(format("OptiQ rows of %s: %zu bytes, %zu expected for %s", ggml_get_name(tensor),
+                        (size_t) optiq_rows.tellg(), expect, ggml_type_name(new_type)));
+                }
+                optiq_rows.seekg(0);
+            }
+        }
+
         size_t new_size;
 
         if (params->dry_run) {
@@ -3646,7 +3713,26 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             total_size_new += new_size;
         } else {
             // no --dry-run, perform quantization
-            if (!quantize) {
+            if (optiq_rows.is_open() && optiq_rows) {
+                LLAMA_LOG_INFO("OptiQ rows (%s%s) ", ggml_type_name(new_type), optiq_ne0 != tensor->ne[0] ? ", padded" : "");
+                if (optiq_ne0 != tensor->ne[0]) {
+                    static bool warned = false;
+                    if (!warned) {
+                        warned = true;
+                        LLAMA_LOG_WARN("\n%s: rows padded to whole blocks (%s: %lld -> %lld): only this build reads such a file; "
+                                       "use a recipe with a type whose block fits the row width (q4_0 ... q8_0) for a portable one\n",
+                                       __func__, ggml_get_name(tensor), (long long) tensor->ne[0], (long long) optiq_ne0);
+                    }
+                }
+                new_size = (size_t) ggml_nrows(tensor) * ggml_row_size(new_type, optiq_ne0);
+                std::vector<char> buf(std::min<size_t>(new_size, (size_t) 64 << 20));
+                for (size_t offs = 0; offs < new_size; offs += buf.size()) {
+                    const size_t sz = std::min(buf.size(), new_size - offs);
+                    optiq_rows.read(buf.data(), sz);
+                    fout.write(buf.data(), sz);
+                }
+                LLAMA_LOG_INFO("size = %.2f MiB -> %.2f MiB\n", tensor_size/1024.0/1024.0, new_size/1024.0/1024.0);
+            } else if (!quantize) {
                 new_size = tensor_size;
                 LLAMA_LOG_INFO("size = %.2f MiB\n", tensor_size/1024.0/1024.0);
 
@@ -3748,6 +3834,9 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             total_size_new += new_size;
 
             // update the gguf metadata as we go
+            if (optiq_ne0 > 0 && optiq_ne0 != tensor->ne[0]) {
+                gguf_set_tensor_ne0(ctx_outs[cur_split].get(), metadata[i].name.c_str(), optiq_ne0);
+            }
             gguf_set_tensor_type(ctx_outs[cur_split].get(), metadata[i].name.c_str(), new_type);
             GGML_ASSERT(gguf_get_tensor_size(ctx_outs[cur_split].get(), gguf_find_tensor(ctx_outs[cur_split].get(), metadata[i].name.c_str())) == new_size);
 
@@ -3799,7 +3888,9 @@ llama_model_quantize_params llama_model_quantize_default_params() {
         /*.state_file                  =*/ nullptr,
         /*.target_exclude              =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
-        /*.abort_callback_data         =*/ nullptr
+        /*.abort_callback_data         =*/ nullptr,
+        /*.recipe_out                  =*/ nullptr,
+        /*.optiq_dir                   =*/ nullptr
     };
 
     return result;

@@ -1,6 +1,7 @@
 #include "build-info.h"
 #include "common.h"
 #include "imatrix-loader.h"
+#include "../optiq/recipe/recipe-yaml.h"
 
 #include <atomic>
 #include <cmath>
@@ -90,6 +91,24 @@ static bool striequals(const char * a, const char * b) {
     return *a == *b;
 }
 
+// the name of an export ends with its format, which is where the Hugging Face parser reads it from:
+// <name>-<FTYPE>.gguf, and with --keep-split <name>-<FTYPE>-00001-of-0000N.gguf (the shard suffix is added later)
+static std::string export_name(std::string name, const std::string & ftype, bool keep_split) {
+    const std::string ext = ".gguf";
+    if (name.size() >= ext.size() && name.compare(name.size() - ext.size(), ext.size(), ext) == 0) {
+        name.resize(name.size() - ext.size());
+    }
+    auto lower = [](std::string s) { for (auto & c : s) { c = (char) std::tolower((unsigned char) c); } return s; };
+    const std::string tail = lower(ftype);
+    const std::string low  = lower(name);
+    const bool has = low.size() > tail.size() && low.compare(low.size() - tail.size(), tail.size(), tail) == 0 &&
+                     (low[low.size() - tail.size() - 1] == '-' || low[low.size() - tail.size() - 1] == '.');
+    if (!has) {
+        name += "-" + ftype;
+    }
+    return keep_split ? name : name + ext;
+}
+
 static bool try_parse_ftype(const std::string & ftype_str_in, llama_ftype & ftype, std::string & ftype_str_out) {
     std::string ftype_str;
 
@@ -155,6 +174,14 @@ static void usage(const char * executable) {
     printf("  --prune-layers L0,L1,L2...\n");
     printf("                                      comma-separated list of layer numbers to prune from the model\n");
     printf("                                      WARNING: this is an advanced option, use with care.\n");
+    printf("  --recipe recipe.yaml\n");
+    printf("                                      a recipe (YAML): the type of the tensors it names; --tensor-type comes first\n");
+    printf("  --recipe-out recipe.yaml\n");
+    printf("                                      write the type and the method of every tensor as a recipe (works with --dry-run)\n");
+    printf("  --optiq-dir DIR\n");
+    printf("                                      use the rows <DIR>/<tensor>.q that optiq-layer searched\n");
+    printf("  --quantized-by NAME, --optiq-repo-url URL\n");
+    printf("                                      general.quantized_by and quantize.optiq.repo_url of an export made with --optiq-dir\n");
     printf("  --keep-split\n");
     printf("                                      generate quantized model in the same shards as input\n");
     printf("  --override-kv KEY=TYPE:VALUE\n");
@@ -618,6 +645,8 @@ int llama_quantize(int argc, char ** argv) {
     std::vector<std::string> excluded_weights;
     std::vector<llama_model_kv_override> kv_overrides;
     std::vector<tensor_type_option> tensor_type_opts;
+    std::string recipe_in, recipe_out, optiq_dir;
+    std::string quantized_by = "OptiQ", repo_url = "https://github.com/srose69/optiq";   // the metadata of an export made with OptiQ rows
     std::vector<int> prune_layers;
     std::vector<ggml_type> target_exclude;
     float target_bpw = -1.0f;
@@ -703,6 +732,31 @@ int llama_quantize(int argc, char ** argv) {
             } else {
                 usage(argv[0]);
             }
+        } else if (strcmp(argv[arg_idx], "--recipe") == 0) {
+            if (arg_idx == argc-1) {
+                usage(argv[0]);
+            }
+            recipe_in = argv[++arg_idx];
+        } else if (strcmp(argv[arg_idx], "--recipe-out") == 0) {
+            if (arg_idx == argc-1) {
+                usage(argv[0]);
+            }
+            recipe_out = argv[++arg_idx];
+        } else if (strcmp(argv[arg_idx], "--quantized-by") == 0) {
+            if (arg_idx == argc-1) {
+                usage(argv[0]);
+            }
+            quantized_by = argv[++arg_idx];
+        } else if (strcmp(argv[arg_idx], "--optiq-repo-url") == 0) {
+            if (arg_idx == argc-1) {
+                usage(argv[0]);
+            }
+            repo_url = argv[++arg_idx];
+        } else if (strcmp(argv[arg_idx], "--optiq-dir") == 0) {
+            if (arg_idx == argc-1) {
+                usage(argv[0]);
+            }
+            optiq_dir = argv[++arg_idx];
         } else if (strcmp(argv[arg_idx], "--keep-split") == 0) {
             params.keep_split = true;
         } else if (strcmp(argv[arg_idx], "--max-buffer-size") == 0) {
@@ -799,11 +853,71 @@ int llama_quantize(int argc, char ** argv) {
         sschema.push_back(nullptr);  // array terminator
         params.stats_schema = sschema.data();
     }
+    // the metadata of an export made with the rows of OptiQ: who quantized it, how, and from what (no paths, only names)
+    if (!optiq_dir.empty()) {
+        recipe rc;
+        std::string err;
+        if (recipe_read(optiq_dir + "/optiq.yaml", rc, err)) {
+            auto has_key = [&](const char * key) { for (const auto & o : kv_overrides) { if (strcmp(o.key, key) == 0) { return true; } } return false; };
+            auto add_str = [&](const char * key, const std::string & val) {
+                if (has_key(key)) { return; }
+                llama_model_kv_override kvo;
+                std::strcpy(kvo.key, key);
+                kvo.tag = LLAMA_KV_OVERRIDE_TYPE_STR;
+                strncpy(kvo.val_str, val.c_str(), 127);
+                kvo.val_str[127] = '\0';
+                kv_overrides.emplace_back(std::move(kvo));
+            };
+            auto add_int = [&](const char * key, int64_t val) {
+                if (has_key(key)) { return; }
+                llama_model_kv_override kvo;
+                std::strcpy(kvo.key, key);
+                kvo.tag = LLAMA_KV_OVERRIDE_TYPE_INT;
+                kvo.val_i64 = val;
+                kv_overrides.emplace_back(std::move(kvo));
+            };
+            std::map<std::string, int> hist;
+            for (const recipe_entry & e : rc.tensors) { ++hist[e.type]; }
+            std::string types;
+            for (const auto & kv : hist) { types += (types.empty() ? "" : " ") + kv.first + ":" + std::to_string(kv.second); }
+            auto meta = [&](const char * k) { const auto it = rc.meta.find(k); return it == rc.meta.end() ? std::string("?") : it->second; };
+            add_str("general.quantized_by", quantized_by);
+            add_str("quantize.optiq.repo_url", repo_url);
+            add_str("quantize.optiq.version", meta("version"));
+            add_int("quantize.optiq.tensors", (int64_t) rc.tensors.size());
+            add_str("quantize.optiq.types", types);
+        } else {
+            fprintf(stderr, "%s: no OptiQ recipe in %s (%s)\n", __func__, optiq_dir.c_str(), err.c_str());
+        }
+    }
     if (!kv_overrides.empty()) {
         kv_overrides.emplace_back();
         kv_overrides.back().key[0] = 0;
         params.kv_overrides = kv_overrides.data();
     }
+    // the recipe (YAML) gives a type per tensor; --tensor-type on the command line comes first and wins over it
+    if (!recipe_in.empty()) {
+        recipe rc;
+        std::string err;
+        if (!recipe_read(recipe_in, rc, err)) {
+            fprintf(stderr, "%s: recipe: %s\n", __func__, err.c_str());
+            return 1;
+        }
+        for (const recipe_entry & e : rc.tensors) {
+            if (e.method == "keep") { continue; }
+            const ggml_type t = parse_ggml_type(e.type.c_str());
+            if (t == GGML_TYPE_COUNT) {
+                fprintf(stderr, "%s: recipe: invalid type '%s' for %s\n", __func__, e.type.c_str(), e.name.c_str());
+                return 1;
+            }
+            std::string pat = "^";                                   // the exact tensor name
+            for (char c : e.name) { if (strchr(".[]()*+?{}|\\^$", c)) { pat += '\\'; } pat += c; }
+            pat += "$";
+            tensor_type_opts.push_back({ pat, t });
+        }
+    }
+    if (!recipe_out.empty()) { params.recipe_out = recipe_out.c_str(); }
+    if (!optiq_dir.empty())  { params.optiq_dir  = optiq_dir.c_str(); }
     if (!tensor_type_opts.empty()) {
         tto.reserve(tensor_type_opts.size() + 1);
         for (const auto & tt : tensor_type_opts) { tto.push_back({tt.name.c_str(), tt.type}); }
@@ -887,6 +1001,8 @@ int llama_quantize(int argc, char ** argv) {
         }
         if (ftype_str == "COPY") {
            params.only_copy = true;
+        } else if (!params.dry_run) {
+            fname_out = export_name(fname_out, ftype_str, params.keep_split);
         }
         arg_idx++;
     }

@@ -475,6 +475,8 @@ extern "C" {
         const enum ggml_type * target_exclude;                      // pointer to excluded GGML_TYPEs
         ggml_abort_callback abort_callback;                         // callback to abort quantization
         void * abort_callback_data;                                 // pointer to user data for abort_callback
+        const char * recipe_out;                                    // OptiQ: write the type and method of every tensor to this YAML file
+        const char * optiq_dir;                                     // OptiQ: use the rows <optiq_dir>/<tensor>.q for the tensors that have them
     } llama_model_quantize_params;
 
     typedef struct llama_logit_bias {
