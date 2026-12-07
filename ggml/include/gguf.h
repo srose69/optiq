@@ -167,6 +167,9 @@ extern "C" {
     //   in such a way that the tensor data remains as one contiguous block (except for padding)
     GGML_API void gguf_set_tensor_type(struct gguf_context * ctx, const char * name, enum ggml_type type);
 
+    // the row width of a tensor whose rows were padded with zeros to whole blocks of its type (call before gguf_set_tensor_type)
+    GGML_API void gguf_set_tensor_ne0(struct gguf_context * ctx, const char * name, int64_t ne0);
+
     // assumes that at least gguf_get_tensor_size bytes can be read from data
     GGML_API void gguf_set_tensor_data(struct gguf_context * ctx, const char * name, const void * data);
 

@@ -993,6 +993,14 @@ const struct ggml_tensor * llama_model_loader::check_tensor_dims(
         }
     } else {
         for (size_t i = 0; i < GGML_MAX_DIMS; ++i) {
+            // OptiQ: the rows of a quantized weight whose width is not a whole number of blocks are padded with zero
+            // channels to the next whole block; the graph pads the activation to match (llm_graph_context::build_lora_mm)
+            if (i == 0 && !ne.empty() && ne[0] != cur->ne[0] && ggml_is_quantized(cur->type)) {
+                const int64_t blck = ggml_blck_size(cur->type);
+                if (ne[0] % blck != 0 && (ne[0] + blck - 1) / blck * blck == cur->ne[0]) {
+                    continue;
+                }
+            }
             if ((i < ne.size() && ne[i] != cur->ne[i]) || (i >= ne.size() && cur->ne[i] != 1)) {
                 is_ok = false;
                 break;

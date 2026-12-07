@@ -1877,7 +1877,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
-        LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+        // a graph that an eval callback stopped on purpose (GGML_STATUS_ABORTED) is not an error
+        if (status == GGML_STATUS_ABORTED) {
+            LLAMA_LOG_DEBUG("%s: the compute was stopped by the eval callback\n", __func__);
+        } else {
+            LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+        }
         ret = status;
         return nullptr;
     }
@@ -2417,7 +2422,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     continue;
                 }
 
-                LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
+                if (status == GGML_STATUS_ABORTED) {
+                    LLAMA_LOG_DEBUG("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
+                } else {
+                    LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
+                }
 
                 memory->seq_rm(s, pos_min[s], -1);
             }
@@ -3175,7 +3184,7 @@ ggml_status llama_context::graph_compute(
     copy_experts.reset();
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
-    if (status != GGML_STATUS_SUCCESS) {
+    if (status != GGML_STATUS_SUCCESS && status != GGML_STATUS_ABORTED) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
 

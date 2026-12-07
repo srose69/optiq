@@ -1924,6 +1924,11 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur) const {
+    // OptiQ: a weight whose rows were padded with zero channels to whole quantization blocks reads the activation padded
+    // with zeros (the padded channels carry nothing)
+    if (w->ne[0] > cur->ne[0]) {
+        cur = ggml_pad(ctx0, cur, (int) (w->ne[0] - cur->ne[0]), 0, 0, 0);
+    }
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
@@ -2000,6 +2005,11 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
                  bool   cached) const {
     ggml_tensor * w_s = get_weight_scale(w);
     ggml_tensor * x_s = get_input_scale(w);
+    // OptiQ: a weight whose rows were padded with zero channels to whole quantization blocks reads the activation padded
+    // with zeros (the padded channels carry nothing)
+    if (w->ne[0] > cur->ne[0]) {
+        cur = ggml_pad(ctx0, cur, (int) (w->ne[0] - cur->ne[0]), 0, 0, 0);
+    }
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     // the experts in the MoE cache are selected by their slots

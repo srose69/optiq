@@ -1043,6 +1043,11 @@ struct llama_model {
 
     void print_info() const;
 
+    // layers that repeat the weights of another layer (the loop passes of inkling2_loop) belong to the device of that layer,
+    // and the split of the layers over the devices runs over the layers that have weights of their own
+    virtual int layer_of_weights(int il) const { return il; }
+    virtual int n_layers_with_weights() const { return (int) hparams.n_layer_all; }
+
     ggml_backend_dev_t dev_layer(int il) const;
     ggml_backend_dev_t dev_output() const;
 
