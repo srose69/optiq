@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+struct optiq_arch;
+
 // the inputs of the matmuls of one stage over the sample set, X [rows][C]; for expert weights ids [tokens][nu] is the
 // router's choice of every token (rows of X are token major, slot minor when the input is per slot)
 struct optiq_dump {
@@ -32,3 +34,14 @@ int optiq_run_stage(int layer, int stage, int device, optiq_dumps & dumps, std::
 // starts reading the weights of the layer's stages in the background (bf16 to float and the plain quantization), in the order
 // of the stages; a stage takes what is ready. Call it as early as the layer is known (the next layer's while this one runs)
 void optiq_prefetch_layer(int layer, int qtype);
+
+// the architecture the stages belong to (the layer driver takes it from the loaded model, optiq-stage from the gguf)
+void optiq_set_arch(const optiq_arch * a);
+#include <set>
+void optiq_set_present(const std::set<std::string> * have);
+const optiq_arch * optiq_arch_of_file(const std::string & path);
+
+// the recipe of the run: the ggml type of the tensors it names, the tensors left to the vanilla quantizer, and the type of the rest
+void optiq_set_recipe(const std::map<std::string, int> & types, const std::set<std::string> & skip, int default_type);
+int optiq_type_of(const std::string & tensor);
+bool optiq_wanted(const std::string & tensor);
