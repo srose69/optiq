@@ -3,7 +3,7 @@
 // in one batch, and the quantized tensors are swapped into the loaded model, so nothing is reloaded between stages and layers
 //
 // usage: optiq-layer -m shard1.gguf -f wiki.test.raw -c 512 -ngl 99 --ol-model shard1 [--ol-model shard2 ...]
-//            --ol-from 0 --ol-to 39 --ol-seqs 400 --ol-chunks 100 --ol-out q [--ol-seed 1] [--ol-par 4]
+//            [--ol-from 0] [--ol-to <last layer>] [--ol-seqs 400] [--ol-chunks 100] [--ol-out rows] [--ol-seed 1] [--ol-par 4]
 //            [--ol-type q2_K|q3_K|q4_K|q5_K|q6_K|q4_0|q4_1|q5_0|q5_1|q8_0]   the quantization type (q4_K)
 //            [--ol-recipe recipe.yaml]   the type and method of every tensor (llama-quantize --recipe-out writes one)
 //            [--ol-no-quant --ol-dir dir]   only capture: the inputs of every stage are written to <dir>/L<layer>.s<stage>/
@@ -276,9 +276,9 @@ int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
     setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1);
 
-    int from = 0, to = 39, n_seqs = 400, n_chunks = 100, seed = 1, device = -1, par = 4;   // device -1: all devices
+    int from = 0, to = -1, n_seqs = 400, n_chunks = 100, seed = 1, device = -1, par = 4;   // device -1: all devices
     bool quantize = true;
-    std::string dir = "/dev/shm/ol", out = "q", qtype_name = "q4_K", recipe_path;
+    std::string dir = "/dev/shm/ol", out = "rows", qtype_name = "q4_K", recipe_path;
     std::vector<char *> args;
     for (int i = 0; i < argc; ++i) {
         const std::string a = argv[i];
@@ -404,6 +404,15 @@ int main(int argc, char ** argv) {
             for (int c = 0; c < nc; ++c) {
                 chunks.emplace_back(tokens.begin() + (size_t) c * per, tokens.begin() + (size_t) (c + 1) * per);
             }
+        }
+    }
+    {   // without --ol-to the search goes to the last layer of the model
+        const int n_layer = llama_model_n_layer(model);
+        if (to >= n_layer) {
+            LOG_WRN("--ol-to %d is past the last layer, using %d\n", to, n_layer - 1);
+        }
+        if (to < 0 || to >= n_layer) {
+            to = n_layer - 1;
         }
     }
     LOG_INF("%zu sequences of %d tokens (%d random, rest text), %d per decode, layers %d..%d, %s\n", chunks.size(), seq_len, n_seqs, par, from, to, qtype_name.c_str());
