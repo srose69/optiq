@@ -2062,12 +2062,15 @@ int llama_perplexity(int argc, char ** argv) {
             std::vector<char> q((size_t) f.tellg());
             f.seekg(0);
             f.read(q.data(), q.size());
-            const size_t need = ggml_row_size(type, t->ne[0]) * t->ne[1] * t->ne[2];
+            const int64_t blck = ggml_blck_size(type);
+            const int64_t ne0  = (t->ne[0] + blck - 1) / blck * blck;      // rows padded with zero channels to whole blocks
+            const size_t need = ggml_row_size(type, ne0) * t->ne[1] * t->ne[2];
             if (q.size() != need || need > ggml_nbytes(t)) {
                 LOG_ERR("%s: swap %s: %zu bytes, expected %zu\n", __func__, kv.first.c_str(), q.size(), need);
                 return 1;
             }
             t->type  = type;
+            t->ne[0] = ne0;
             t->nb[0] = ggml_type_size(type);
             t->nb[1] = ggml_row_size(type, t->ne[0]);
             t->nb[2] = t->nb[1] * t->ne[1];
