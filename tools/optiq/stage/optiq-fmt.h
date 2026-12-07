@@ -23,19 +23,27 @@
 #define OQ_HD
 #endif
 
-enum { OQ_Q2_K = 2, OQ_Q3_K = 3, OQ_Q4_K = 4, OQ_Q5_K = 5, OQ_Q6_K = 6 };
+enum { OQ_Q2_K = 2, OQ_Q3_K = 3, OQ_Q4_K = 4, OQ_Q5_K = 5, OQ_Q6_K = 6, OQ_Q4_0 = 10, OQ_Q4_1 = 11, OQ_Q5_0 = 12, OQ_Q5_1 = 13, OQ_Q8_0 = 14 };
 
 typedef struct {
     int type, SB, sbs, nsbb, nmax, offq, offs, lsmax, lmmax, has_min, blk_bytes;
+    int qk;      // weights per block of the fp16 scale: 256 (K types), 32 (the legacy types)
+    int nols;    // 1: no multipliers to move (the legacy types have one scale per block of 32 and nothing between scale and code)
 } oq_fmt;
 
 static inline oq_fmt oq_fmt_of(int type) {
     switch (type) {
-        case OQ_Q2_K: return { OQ_Q2_K, 16, 4, 16, 3,  0, 0,   15, 15, 1, 84 };
-        case OQ_Q3_K: return { OQ_Q3_K, 16, 4, 16, 7,  4, 32,  63, 0,  0, 110 };
-        case OQ_Q5_K: return { OQ_Q5_K, 32, 5, 8,  31, 0, 0,   63, 63, 1, 176 };
-        case OQ_Q6_K: return { OQ_Q6_K, 16, 4, 16, 63, 32, 128, 255, 0, 0, 210 };
-        default:      return { OQ_Q4_K, 32, 5, 8,  15, 0, 0,   63, 63, 1, 144 };
+        case OQ_Q2_K: return { OQ_Q2_K, 16, 4, 16, 3,  0, 0,   15, 15, 1, 84,  256, 0 };
+        case OQ_Q3_K: return { OQ_Q3_K, 16, 4, 16, 7,  4, 32,  63, 0,  0, 110, 256, 0 };
+        case OQ_Q5_K: return { OQ_Q5_K, 32, 5, 8,  31, 0, 0,   63, 63, 1, 176, 256, 0 };
+        case OQ_Q6_K: return { OQ_Q6_K, 16, 4, 16, 63, 32, 128, 255, 0, 0, 210, 256, 0 };
+        // w = d (q - offq) [- dmin lm with lm = 1] per block of 32: the multiplier ls is the constant 1
+        case OQ_Q4_0: return { OQ_Q4_0, 32, 5, 1,  15, 8,  0,   1, 0, 0, 18,  32, 1 };
+        case OQ_Q4_1: return { OQ_Q4_1, 32, 5, 1,  15, 0,  0,   1, 1, 1, 20,  32, 1 };
+        case OQ_Q5_0: return { OQ_Q5_0, 32, 5, 1,  31, 16, 0,   1, 0, 0, 22,  32, 1 };
+        case OQ_Q5_1: return { OQ_Q5_1, 32, 5, 1,  31, 0,  0,   1, 1, 1, 24,  32, 1 };
+        case OQ_Q8_0: return { OQ_Q8_0, 32, 5, 1,  255, 128, 0, 1, 0, 0, 34,  32, 1 };      // the int8 code stored as q + 128
+        default:      return { OQ_Q4_K, 32, 5, 8,  15, 0, 0,   63, 63, 1, 144, 256, 0 };
     }
 }
 
@@ -67,6 +75,25 @@ OQ_HD static inline void oq_put16(uint8_t * p, uint16_t v) { p[0] = (uint8_t) (v
 
 OQ_HD static inline void oq_unpack(int type, const uint8_t * b, uint8_t * q, uint8_t * ls, uint8_t * lm, uint16_t * d, uint16_t * dm) {
     switch (type) {
+        case OQ_Q4_0: case OQ_Q4_1: case OQ_Q5_0: case OQ_Q5_1: case OQ_Q8_0: {
+            const bool has_m = type == OQ_Q4_1 || type == OQ_Q5_1;
+            const bool five  = type == OQ_Q5_0 || type == OQ_Q5_1;
+            *d = oq_u16(b);
+            // ggml keeps m (the value of code 0); the engine's min is dmin with lm = 1 and w = d q - dmin lm, so dmin = -m
+            *dm = has_m ? (uint16_t) (oq_u16(b + 2) ^ 0x8000) : 0;
+            ls[0] = 1; lm[0] = has_m ? 1 : 0;
+            if (type == OQ_Q8_0) {
+                for (int e = 0; e < 32; ++e) q[e] = (uint8_t) ((int) (int8_t) b[2 + e] + 128);
+                break;
+            }
+            const uint8_t * qh = b + 2 + (has_m ? 2 : 0);
+            const uint8_t * qs = qh + (five ? 4 : 0);
+            const uint32_t hb = five ? (uint32_t) qh[0] | ((uint32_t) qh[1] << 8) | ((uint32_t) qh[2] << 16) | ((uint32_t) qh[3] << 24) : 0;
+            for (int j = 0; j < 16; ++j) {
+                q[j]      = (uint8_t) ((qs[j] & 0xF) | (five ? (((hb >> j) & 1) << 4) : 0));
+                q[j + 16] = (uint8_t) ((qs[j] >> 4)  | (five ? (((hb >> (j + 16)) & 1) << 4) : 0));
+            }
+        } break;
         case OQ_Q2_K: {
             for (int j = 0; j < 16; ++j) { ls[j] = b[j] & 15; lm[j] = b[j] >> 4; }
             const uint8_t * qs = b + 16;
@@ -125,6 +152,24 @@ OQ_HD static inline void oq_unpack(int type, const uint8_t * b, uint8_t * q, uin
 
 OQ_HD static inline void oq_pack(int type, uint8_t * b, const uint8_t * q, const uint8_t * ls, const uint8_t * lm, uint16_t d, uint16_t dm) {
     switch (type) {
+        case OQ_Q4_0: case OQ_Q4_1: case OQ_Q5_0: case OQ_Q5_1: case OQ_Q8_0: {
+            const bool has_m = type == OQ_Q4_1 || type == OQ_Q5_1;
+            const bool five  = type == OQ_Q5_0 || type == OQ_Q5_1;
+            oq_put16(b, d);
+            if (has_m) oq_put16(b + 2, (uint16_t) (dm ^ 0x8000));
+            if (type == OQ_Q8_0) {
+                for (int e = 0; e < 32; ++e) b[2 + e] = (uint8_t) (int8_t) ((int) q[e] - 128);
+                break;
+            }
+            uint8_t * qh = b + 2 + (has_m ? 2 : 0);
+            uint8_t * qs = qh + (five ? 4 : 0);
+            uint32_t hb = 0;
+            for (int j = 0; j < 16; ++j) {
+                qs[j] = (uint8_t) ((q[j] & 0xF) | ((q[j + 16] & 0xF) << 4));
+                if (five) hb |= (uint32_t) ((q[j] >> 4) & 1) << j | (uint32_t) ((q[j + 16] >> 4) & 1) << (j + 16);
+            }
+            if (five) { qh[0] = hb & 0xFF; qh[1] = (hb >> 8) & 0xFF; qh[2] = (hb >> 16) & 0xFF; qh[3] = (hb >> 24) & 0xFF; }
+        } break;
         case OQ_Q2_K: {
             for (int j = 0; j < 16; ++j) b[j] = (uint8_t) ((ls[j] & 15) | ((lm[j] & 15) << 4));
             uint8_t * qs = b + 16;

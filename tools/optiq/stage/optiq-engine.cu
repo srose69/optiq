@@ -41,7 +41,7 @@
 #define CB(x) do { cublasStatus_t s_ = (x); if (s_ != CUBLAS_STATUS_SUCCESS) { fprintf(stderr, "optiq-engine %s:%d cublas %d\n", __FILE__, __LINE__, (int) s_); return -1; } } while (0)
 #define DA(p, bytes) CK(dalloc(&(p), (size_t) (bytes)))
 
-static const int QK = 256;
+static const int QKMAX = 256;                 // the largest block of one fp16 scale; QK of a format is F.qk (256, or 32 for the legacy types)
 
 struct optiq_group {
     int      device;
@@ -98,6 +98,29 @@ extern "C" void optiq_engine_trim(void) {
     cudaSetDevice(cur);
 }
 
+// The maximum dynamic shared memory of a kernel is a property of the function, shared by every thread that launches it: set to
+// what one row needs it would be changed under the feet of another thread working on a row of another width. It is set once
+// per function and device to everything the device allows after the static shared memory of the kernel; a launch asks for
+// what it needs
+#include <set>
+template <class K>
+static cudaError_t max_dyn_smem(K fn) {
+    static std::mutex mu;
+    static std::set<std::pair<const void *, int>> done;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    std::lock_guard<std::mutex> lk(mu);
+    if (done.count({ (const void *) fn, dev })) return cudaSuccess;
+    int optin = 0;
+    cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+    cudaFuncAttributes fa;
+    cudaError_t e = cudaFuncGetAttributes(&fa, (const void *) fn);
+    if (e != cudaSuccess) return e;
+    e = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, optin - (int) fa.sharedSizeBytes);
+    if (e == cudaSuccess) done.insert({ (const void *) fn, dev });
+    return e;
+}
+
 extern "C" int optiq_device_count(void) {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess) return 0;
@@ -117,6 +140,7 @@ struct stp {
 
 // one thread per super-block
 __global__ void k_unpack(const uint8_t * B, oq_fmt F, int64_t nblk_total, stp s) {
+    const int QK = F.qk;
     const int64_t bi = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (bi >= nblk_total) return;
     oq_unpack(F.type, B + bi * F.blk_bytes, s.q + bi * QK, s.ls + bi * F.nsbb, s.lm + bi * F.nsbb,
@@ -124,6 +148,7 @@ __global__ void k_unpack(const uint8_t * B, oq_fmt F, int64_t nblk_total, stp s)
 }
 
 __global__ void k_pack(uint8_t * B, oq_fmt F, int64_t nblk_total, stp s) {
+    const int QK = F.qk;
     const int64_t bi = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (bi >= nblk_total) return;
     oq_pack(F.type, B + bi * F.blk_bytes, s.q + bi * QK, s.ls + bi * F.nsbb, s.lm + bi * F.nsbb,
@@ -131,12 +156,14 @@ __global__ void k_pack(uint8_t * B, oq_fmt F, int64_t nblk_total, stp s) {
 }
 
 __device__ __forceinline__ float recon(const oq_fmt & F, const uint8_t * q, const uint8_t * ls, const uint8_t * lm, const __half * d, const __half * dm, int l) {
+    const int QK = F.qk;
     const int j = l >> F.sbs, s = l / QK;
     return __half2float(d[s]) * (float) ((int) ls[j] - F.offs) * (float) ((int) q[l] - F.offq) - __half2float(dm[s]) * (float) lm[j];
 }
 
 // e = x_hat - x for all rows
 __global__ void k_err(const float * X, int n, oq_fmt F, int64_t total, stp s, float * E) {
+    const int QK = F.qk;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
     const int64_t row = i / n;
@@ -146,7 +173,7 @@ __global__ void k_err(const float * X, int n, oq_fmt F, int64_t total, stp s, fl
 }
 
 // the rows with mask[row] set are copied from src to dst: one launch instead of five copies per row
-__global__ void k_copy_rows(const uint8_t * mask, int n, int nsb, stp dst, stp src) {
+__global__ void k_copy_rows(const uint8_t * mask, int n, int nsb, int QK, stp dst, stp src) {
     const int row = blockIdx.x;
     if (!mask[row]) return;
     const int nb = n / QK;
@@ -371,7 +398,7 @@ __global__ void k_tilt_weights(const float * D, int64_t T, int64_t TO, const rob
 // Moves are taken steepest first (the best of all candidates of the row) until none improves f.
 
 // diagonal blocks of G in compact form, shared by all rows: Gs[j] = G[SB j.., SB j..] (SB x SB), Gb[s] (256 x 256)
-__global__ void k_diag_blocks(const float * G, int n, int SB, float * Gs, float * Gb) {
+__global__ void k_diag_blocks(const float * G, int n, int SB, int QK, float * Gs, float * Gb) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t ns = (int64_t) (n / SB) * SB * SB, nbk = (int64_t) (n / QK) * QK * QK;
     if (i < ns) {
@@ -391,9 +418,11 @@ template <int NT>
 __global__ void k_k2_descent(const float * X, int n, oq_fmt F, const float * G, const float * Gs, const float * Gb, const float * G0,
                              const float * V, const int * rows, stp S, float * E, int max_moves,
                              unsigned long long * stats, unsigned long long * prof) {
+    const int QK = F.qk;
     extern __shared__ float smem[];
     float * g = smem;                 // [n]
-    float * e = g + n;                // [n]
+    // e: shared memory next to g, or for rows too wide for it (n > 8192) the output row E itself, in global memory
+    float * e = n > 8192 ? E + (size_t) rows[blockIdx.x] * n : g + n;
     // w_d = Gb u_d and w_m = Gb u_m of every super-block (u_d: change of the error per unit of d, u_m per unit of dmin),
     // kept up to date by the moves, so that a tier 3 candidate is two dot products of length 256 instead of a 256 x 256
     // matrix-vector product read from memory (a row of up to 4096 weights; wider rows use the plain evaluation)
@@ -404,7 +433,7 @@ __global__ void k_k2_descent(const float * X, int n, oq_fmt F, const float * G, 
     __shared__ int s_sp, s_ll, s_i0, s_ismin;
     __shared__ float shv[2 * (NT / 32)];
     __shared__ int shi[2 * (NT / 32)];
-    __shared__ float s_del[QK];
+    __shared__ float s_del[QKMAX];
     __shared__ int s_l0, s_cnt;
     const int SB = F.SB, sbs = F.sbs, SB2 = SB * SB, SBS = SB + 1;
     const int row = rows[blockIdx.x];
@@ -481,7 +510,7 @@ __global__ void k_k2_descent(const float * X, int n, oq_fmt F, const float * G, 
             // change of f for s units is 2 s lin + s^2 quad exactly, so the best integer s comes in one evaluation:
             // candidate c = nlm j + (lm), packed as c * 1024 + s + 512
             best = 0.0f; bi = -1;
-            for (int c = threadIdx.x; c < nsb * nlm; c += NT) {
+            for (int c = threadIdx.x; c < (F.nols ? 0 : nsb * nlm); c += NT) {
                 const int j = F.has_min ? c / 2 : c, sp = (j * SB) / QK;
                 const bool isls = F.has_min ? (c & 1) == 0 : true;
                 const float db = __half2float(dh[sp]), dmb = __half2float(dmh[sp]);
@@ -548,7 +577,7 @@ __global__ void k_k2_descent(const float * X, int n, oq_fmt F, const float * G, 
                 if (!(quad > 0)) continue;
                 const float hv = __half2float(h);
                 float nv = hv - lin / quad;
-                if (F.has_min) nv = max(nv, 0.0f);        // the affine types have non-negative scale and min; Q3_K and Q6_K scales carry a sign
+                if (F.has_min && F.qk == 256) nv = max(nv, 0.0f);        // the affine K types have non-negative scale and min; Q3_K and Q6_K scales carry a sign (the legacy ones keep their sign)
                 const __half nh = __float2half_rn(nv);
                 const float delta = __half2float(nh) - hv;
                 if (delta == 0.0f || !isfinite(delta)) continue;
@@ -643,6 +672,7 @@ __global__ void __launch_bounds__(NT, MINB) k_k2_reg(const float * __restrict__ 
                          const float * __restrict__ Gs, const float * __restrict__ Gb, const float * __restrict__ G0,
                          const float * __restrict__ Zd, const float * __restrict__ Zm, const float * __restrict__ V, const int * __restrict__ rows, stp S, int max_moves,
                          unsigned long long * stats, unsigned long long * prof) {
+    const int QK = F.qk;
     static_assert(EPT % 4 == 0, "groups of four");
     constexpr int NG = EPT / 4;
     extern __shared__ float4 smem4[];
@@ -659,7 +689,7 @@ __global__ void __launch_bounds__(NT, MINB) k_k2_reg(const float * __restrict__ 
     float * Sj = sGl + n;             // [n / SB] sum of the entries of Gs_j
     __shared__ float shv[2 * (NT / 32)];
     __shared__ int shi[2 * (NT / 32)];
-    __shared__ float s_del[QK];
+    __shared__ float s_del[QKMAX];
     __shared__ int s_l0, s_cnt, s_sp, s_ll, s_i0, s_ismin, s_dq;
     __shared__ float s_du, s_u[32], s_delta;
     __shared__ int s_isd;
@@ -822,7 +852,7 @@ __global__ void __launch_bounds__(NT, MINB) k_k2_reg(const float * __restrict__ 
         unsigned short bnh = 0;
         const long long pa = prof ? clock64() : 0;
         long long pb = pa, pc = pa;
-        if (!(r.x < -tol)) {
+        if (!(r.x < -tol) && !F.nols) {          // (the legacy types have no multiplier to move)
             ++ev2;
             flush();
             // tier 2: the multiplier of a sub-block (and its min) as a line along u
@@ -867,7 +897,7 @@ __global__ void __launch_bounds__(NT, MINB) k_k2_reg(const float * __restrict__ 
         }
         if (!(r.x < -tol)) {
             ++ev3;
-            __syncthreads();
+            flush();                           // (tier 2 may have been skipped)
             // tier 3: fp16 scale and min of a super-block, from the maintained w_d, w_m
             best = 0.0f; bi = -1;
             for (int c = 0; c < nsp * nlm; ++c) {
@@ -887,7 +917,7 @@ __global__ void __launch_bounds__(NT, MINB) k_k2_reg(const float * __restrict__ 
                 if (!(quad > 0)) continue;
                 const float hv = __half2float(h);
                 float nv = hv - __fdividef(lin, quad);
-                if (F.has_min) nv = max(nv, 0.0f);
+                if (F.has_min && F.qk == 256) nv = max(nv, 0.0f);
                 const __half nh = __float2half_rn(nv);
                 const float delta = __half2float(nh) - hv;
                 if (delta == 0.0f || !isfinite(delta)) continue;
@@ -1078,6 +1108,7 @@ __device__ __forceinline__ float j_gain(float deff, float gj, float hj, int q, i
 
 __global__ void k_j_maxgain(const int * rows, int nr, int n, oq_fmt F, const float * GJ, const float * HJ, const uint8_t * Q,
                             const uint8_t * LS, const __half * Dh, unsigned * maxgain) {
+    const int QK = F.qk;
     const int ri = blockIdx.y;
     const int l = blockIdx.x * blockDim.x + threadIdx.x;
     if (ri >= nr || l >= n) return;
@@ -1091,6 +1122,7 @@ __global__ void k_j_maxgain(const int * rows, int nr, int n, oq_fmt F, const flo
 // every element of a row takes its best move when its predicted gain is at least thr times the largest of the row
 __global__ void k_j_moves(const int * rows, int nr, int n, oq_fmt F, const float * GJ, const float * HJ, const float * thr,
                           const unsigned * maxgain, uint8_t * Q, const uint8_t * LS, const __half * Dh) {
+    const int QK = F.qk;
     const int ri = blockIdx.y;
     const int l = blockIdx.x * blockDim.x + threadIdx.x;
     if (ri >= nr || l >= n) return;
@@ -1200,6 +1232,21 @@ __global__ void k_row_sumsq(const float * D, int64_t T, double * out) {
 __global__ void k_sigma(const double * s2, float * t, int64_t R, double T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < R) t[i] = (float) sqrt(s2[i] / T);
+}
+
+// l1[t] = c_t sum_l |a_tl|
+__global__ void k_l1(const float * A, int64_t T, int n, const float * c, float * l1) {
+    const int64_t t = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= T) return;
+    double s = 0;
+    for (int l = 0; l < n; ++l) s += fabsf(A[t * n + l]);
+    l1[t] = (float) (s * (c ? fabsf(c[t]) : 1.0f));
+}
+
+// the size of the output of a row cannot count below the error that no representation avoids
+__global__ void k_floor(float * t, int64_t R, float floor_t) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < R) t[i] = fmaxf(t[i], floor_t);
 }
 
 // ---------------------------------------------------------------- shrinkage of the Gram matrix
@@ -1406,6 +1453,7 @@ extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_rep
     const int64_t TO = grp ? grp->TA : T;
     const int n = sl->n;
     const oq_fmt F = oq_fmt_of(sl->type);
+    const int QK = F.qk;
     const int nb = n / QK, nsb = n >> F.sbs;
     if (n % QK) return -2;
     if (grp && (!sl->tok || grp->R != R)) return -2;
@@ -1463,6 +1511,21 @@ extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_rep
             k_row_sumsq<256><<<(unsigned) rc, 256>>>(dD, T, dS + r0);
         }
         k_sigma<<<nblk(R), 256>>>(dS, dt, R, (double) T);
+        // t_r is the size of the bf16 output of the row; a row whose output is below what the format can resolve (its weights are
+        // below the smallest step of an fp16 scale, 2^-24) is wrong by its whole output in any representation. The floor is
+        // that smallest step applied to every input channel, root mean square over the tokens: no row counts as smaller
+        {
+            float * dl1;
+            DA(dl1, T * 4);
+            k_l1<<<nblk(T), 256>>>(dA, T, n, dc, dl1);
+            std::vector<float> l1((size_t) T);
+            CK(cudaMemcpy(l1.data(), dl1, (size_t) T * 4, cudaMemcpyDeviceToHost));
+            dfree(dl1);
+            double acc = 0;
+            for (float v : l1) acc += (double) v * v;
+            const float floor_t = (float) (ldexp(1.0, -24) * sqrt(acc / (double) T));
+            k_floor<<<nblk(R), 256>>>(dt, R, floor_t);
+        }
         dfree(dS);
     }
 
@@ -1576,7 +1639,7 @@ extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_rep
         std::vector<uint8_t> m(R, 0);
         for (int r : rows) m[r] = 1;
         CK(cudaMemcpy(dmask, m.data(), R, cudaMemcpyHostToDevice));
-        k_copy_rows<<<(unsigned) R, 256>>>(dmask, n, nsb, best, cur);
+        k_copy_rows<<<(unsigned) R, 256>>>(dmask, n, nsb, QK, best, cur);
         return 0;
     };
     auto load_best = [&]() -> int {
@@ -1697,14 +1760,14 @@ extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_rep
     // up to 4096 weights a row goes to the register kernel (g, w_d and w_m in shared memory), wider rows to the plain one
     const bool reg_kernel = (n == 512 || n == 1024 || n == 2048 || n == 4096) && !getenv("OPTIQ_PLAIN_KERNEL");
     const size_t smem = (size_t) (reg_kernel ? (F.has_min ? 4 : 3) * n + n / F.SB + 4 : 2 * n) * 4;      // plain: g and e (and for n <= 4096 w_d, w_m below)
-    const size_t smem_plain = (size_t) (n <= 4096 ? (F.has_min ? 4 : 3) : 2) * n * 4;
+    const size_t smem_plain = (size_t) (n > 8192 ? 1 : n <= 4096 ? (F.has_min ? 4 : 3) : 2) * n * 4;
     // 512 weights: the z vectors (z_d, z_m: nsp x n each) instead of w_d, w_m
     const bool zmode = reg_kernel && n == 512;
     const size_t smem_z = (size_t) ((zmode ? (1 + (F.has_min ? 2 : 1) * nb + 1) * n : 0) + n / F.SB + 4) * 4;
-    CK(cudaFuncSetAttribute(k_k2_descent<256>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_plain));
-    CK(cudaFuncSetAttribute(k_k2_descent<128>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_plain));
-    {
-        #define OQ_ATTR(NT_, EPT_, MINB_, ZV_, SM_) CK(cudaFuncSetAttribute(k_k2_reg<NT_, EPT_, MINB_, ZV_>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) (SM_)))
+    CK(max_dyn_smem(k_k2_descent<256>));
+    CK(max_dyn_smem(k_k2_descent<128>));
+    if (reg_kernel) {                                   // (a wide row has the plain kernel only: its shared memory request would be refused)
+        #define OQ_ATTR(NT_, EPT_, MINB_, ZV_, SM_) CK(max_dyn_smem(k_k2_reg<NT_, EPT_, MINB_, ZV_>))
         OQ_ATTR(128, 4, 4, true, smem_z); OQ_ATTR(128, 4, 4, false, smem); OQ_ATTR(128, 8, 3, false, smem); OQ_ATTR(256, 8, 2, false, smem); OQ_ATTR(256, 16, 1, false, smem);
         #undef OQ_ATTR
     }
@@ -1724,7 +1787,7 @@ extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_rep
     if (prof_on) { DA(dprof, 64); }
     {
         const int64_t tot = (int64_t) nsb * F.SB * F.SB + (int64_t) nb * QK * QK;
-        k_diag_blocks<<<nblk(tot), 256>>>(dG, n, F.SB, dGs, dGb);
+        k_diag_blocks<<<nblk(tot), 256>>>(dG, n, F.SB, QK, dGs, dGb);
     }
     rep->passes = 0;
     const int max_moves = getenv("OPTIQ_MAXMOVES") ? atoi(getenv("OPTIQ_MAXMOVES")) : 1 << 22;
@@ -1812,6 +1875,12 @@ extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_rep
     }
     CK(cudaStreamSynchronize(cudaStreamPerThread));
     rep->end_broken = 0; rep->k2 = 0; rep->dmax = 0;
+    if (const char * dump = getenv("OPTIQ_DUMP_BROKEN")) {            // debug: the rows that end broken, one index per line
+        if (FILE * f = fopen(dump, "w")) {
+            for (int64_t r = 0; r < R; ++r) if (broken(hB[r])) fprintf(f, "%lld %.6e\n", (long long) r, (double) hB[r].dmax);
+            fclose(f);
+        }
+    }
     for (int64_t r = 0; r < R; ++r) {
         rep->end_broken += broken(hB[r]);
         rep->k2 += hB[r].k2;
