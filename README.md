@@ -46,7 +46,8 @@ $`G = \tilde A^{\top}\tilde A / T_O`$
 ```
 
 This is exact over the sample set: the full $`n \times n`$ matrix $`G`$ is used, not its diagonal (the diagonal is what an
-imatrix keeps), so correlations between input channels are accounted for.
+imatrix keeps), so correlations between input channels are accounted for. A slice that fewer than $`n`$ tokens reach has a
+rank-deficient $`G`$; there $`G`$ is shrunk towards its diagonal (see [Engine implementation](#engine-implementation)).
 
 **Tail of the output error** (primary objective). Let $`t_r`$ be the size of the *bf16* output of the row: its root mean
 square over the output tokens, $`t_r^2 = \frac{1}{T_O}\sum_t y_t^2`$ (no mean is subtracted; channel means are not
@@ -270,8 +271,14 @@ The result of a run is a set of raw row files `<tensor>.q`; this tree does not c
   The gate and up tensors of one expert share one upload of $`A`$ and one Gram matrix.
 - **Stage 8** shards the rows of the group (`OPTIQ_SHARDS`), and the host side of each member (gather, imatrix start,
   its error) runs six members ahead of the device.
-- **Gram matrices** are built with cuBLAS SGEMM in fp32 with the $`1/T_O`$ normalisation; reductions that feed the
+- **Gram matrices** are built with cuBLAS SGEMM in fp32 with the $`1/T_O`$ normalisation (shrunk as described next for slices with $`T < n`$); reductions that feed the
   saddle points use two-float compensated sums.
+- **Shrinkage of $`G`$ for slices that few tokens reach.** With $`T < n`$ tokens $`G`$ has rank at most $`T`$: $`\kappa_2`$ is blind to
+  the directions outside the span of the tokens, and a move along one of them costs nothing (an fp16 scale can run
+  away to a value that is exact on the sample and meaningless elsewhere). For such slices $`G`$ is replaced by
+  $`G_{\mathrm{eff}} = (1-\rho)\,G + \rho\,\mathrm{diag}(G)`$ with the Ledoit-Wolf intensity $`\rho`$ of the estimator of
+  $`S = (c \circ A)^{\top}(c \circ A)/T`$ (the summed sampling variances of its off-diagonal entries over their squared
+  size; $`\rho = 1`$ for one token), a closed form without tuned constants. Slices with $`T \ge n`$ keep the exact $`G`$.
 
 ## Performance
 
@@ -371,7 +378,21 @@ optiq-stage --model ... --layer 0 --out out --baseline plain|imat [--imatrix ima
 | `OPTIQ_PROFILE` | host-side phase times (capture, worker phases) |
 | `OPTIQ_PROF` | in-kernel `clock64` split of a move: tier 1, 2, 3, apply |
 | `OPTIQ_PLAIN_KERNEL` | use the plain descent kernel instead of the register kernel |
+| `OPTIQ_SHRINK` | `always` shrinks $`G`$ of every slice, `never` (any other value) never does; default: only when $`T < n`$ |
+| `OPTIQ_SWAP_DIR`, `OPTIQ_SWAP_TYPE` | `llama-perplexity` only: replace tensors by `<dir>/<tensor>.q` rows of this type |
 | `QS_START`, `QS_STOP` | graph layer range (qwen4exp), set by the tools |
+
+**Evaluating the result.** The `.q` files can be put into the loaded model by `llama-perplexity`, so perplexity and KL
+divergence of the quantized layers are measured without assembling a GGUF:
+
+```
+OPTIQ_SWAP_DIR=q OPTIQ_SWAP_TYPE=q4_K llama-perplexity -m model-bf16.gguf -f wiki.test.raw -c 512 -ngl 99 \
+    --chunks 200 --kl-divergence-base base.kld --kl-divergence
+```
+
+Every tensor with a file `<OPTIQ_SWAP_DIR>/<tensor>.q` is replaced in place (the file size must match the type
+`OPTIQ_SWAP_TYPE`, default `q4_K`); all other tensors stay bf16, so a partial run (`--ol-from` / `--ol-to`) can be
+evaluated layer range by layer range.
 
 **The usual llama.cpp pipeline** is still here and unchanged:
 

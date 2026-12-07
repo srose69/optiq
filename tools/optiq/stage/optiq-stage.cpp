@@ -512,6 +512,17 @@ static int run_group_stage(const std::string & L, const std::vector<int> & devs,
                 (long long) TA, (long long) dw->X.size(), (long long) dg->X.size());
         return 1;
     }
+    if (getenv("OPTIQ_VERBOSE")) {
+        auto nf = [](const std::vector<float> & v) { int64_t c = 0; for (float x : v) c += !std::isfinite(x); return c; };
+        for (size_t i = 0; i < dd->X.size(); ++i) if (!std::isfinite(dd->X[i])) {
+            const int64_t row = (int64_t) (i / n), tk = row / NU;
+            fprintf(stderr, "stage 8 non-finite at token %lld slot %lld channel %lld value %g expert %d router weight %g; row max |x| of the same token slots:", (long long) tk, (long long) (row % NU), (long long) (i % n), (double) dd->X[i], (int) dd->ids[row], (double) dw->X[row]);
+            for (int64_t k = 0; k < NU; ++k) { float mx = 0; for (int l = 0; l < n; ++l) { float v = dd->X[(tk * NU + k) * n + l]; if (std::isfinite(v)) mx = std::max(mx, std::fabs(v)); } fprintf(stderr, " %g", (double) mx); }
+            fprintf(stderr, "\n");
+        }
+        fprintf(stderr, "stage 8 non-finite: expert inputs %lld, router weights %lld, shexp gate %lld, shexp inputs %lld\n",
+                (long long) nf(dd->X), (long long) nf(dw->X), (long long) nf(dg->X), (long long) nf(ds->X));
+    }
     // members: expert e over its (token, slot) rows with c = router weight; the shared expert over all tokens with c = gate
     std::vector<std::vector<int64_t>> erows(E);           // row index into dd->X (token * NU + slot)
     for (int64_t t = 0; t < TA; ++t) for (int64_t k = 0; k < NU; ++k) erows[dd->ids[t * NU + k]].push_back(t * NU + k);
@@ -702,7 +713,9 @@ int optiq_run_stage(int layer, int stage, int device, optiq_dumps & dumps, std::
     sink out;
     out.mem = qout;
     out.dir = out_dir;
-    return stage == 8 ? run_group_stage(L, devs, dumps, out) : run_plain_stage(stages[stage], L, devs, dumps, out);
+    const int rc = stage == 8 ? run_group_stage(L, devs, dumps, out) : run_plain_stage(stages[stage], L, devs, dumps, out);
+    optiq_engine_trim();                    // the pools keep what the stage allocated (the sizes differ from stage to stage): give it back
+    return rc;
 }
 
 #ifndef OPTIQ_STAGE_NO_MAIN

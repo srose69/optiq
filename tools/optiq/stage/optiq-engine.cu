@@ -85,6 +85,19 @@ static cublasHandle_t blas() {
     return h[dev];
 }
 
+extern "C" void optiq_engine_trim(void) {
+    int cur = 0, n = 0;
+    cudaGetDevice(&cur);
+    if (cudaGetDeviceCount(&n) != cudaSuccess) return;
+    for (int d = 0; d < n; ++d) {
+        cudaMemPool_t pool;
+        if (cudaSetDevice(d) != cudaSuccess) continue;
+        cudaDeviceSynchronize();
+        if (cudaDeviceGetDefaultMemPool(&pool, d) == cudaSuccess) cudaMemPoolTrimTo(pool, 0);
+    }
+    cudaSetDevice(cur);
+}
+
 extern "C" int optiq_device_count(void) {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess) return 0;
@@ -1189,6 +1202,51 @@ __global__ void k_sigma(const double * s2, float * t, int64_t R, double T) {
     if (i < R) t[i] = (float) sqrt(s2[i] / T);
 }
 
+// ---------------------------------------------------------------- shrinkage of the Gram matrix
+//
+// The T slice tokens give a Gram matrix of rank at most T, below the width n for the experts that few tokens reach: the
+// objective is blind to the directions outside the span of the tokens and a move along them costs nothing. G is shrunk to
+// its diagonal, G_eff = (1 - rho) G + rho diag(G), with the Ledoit-Wolf intensity of the estimator of S = (c o A)'(c o A) / T
+// (rho = sum of the sampling variances of the off-diagonal entries over their squared size, no tuned constant): rho -> 0
+// with many tokens, G_eff = diag(G) (what the imatrix assumes) when the tokens say nothing about the correlations
+
+__global__ void k_lw_gram(const float * G, int n, double * acc) {
+    double f = 0, d = 0;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < (int64_t) n * n; i += (int64_t) gridDim.x * blockDim.x) {
+        const double v = G[i];
+        f += v * v;
+        if (i / n == i % n) d += v * v;
+    }
+    for (int o = 16; o > 0; o >>= 1) { f += __shfl_xor_sync(0xffffffff, f, o); d += __shfl_xor_sync(0xffffffff, d, o); }
+    if ((threadIdx.x & 31) == 0) { atomicAdd(acc + 0, f); atomicAdd(acc + 1, d); }
+}
+
+// one block per token: b = column t of B (n floats), y = G b; acc: sum |b|^4, sum b'Gb, sum_i (b_i^2 - S_ii)^2
+__global__ void k_lw_tok(const float * B, const float * Y, const float * G, int n, double kscale, double * acc) {
+    const float * b = B + (size_t) blockIdx.x * n;
+    const float * y = Y + (size_t) blockIdx.x * n;
+    double bb = 0, q = 0, p = 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const double v = b[i];
+        const double sii = kscale * G[(size_t) i * n + i];
+        bb += v * v; q += v * y[i]; p += (v * v - sii) * (v * v - sii);
+    }
+    for (int o = 16; o > 0; o >>= 1) { bb += __shfl_xor_sync(0xffffffff, bb, o); q += __shfl_xor_sync(0xffffffff, q, o); p += __shfl_xor_sync(0xffffffff, p, o); }
+    __shared__ double sh[3][32];
+    if ((threadIdx.x & 31) == 0) { sh[0][threadIdx.x >> 5] = bb; sh[1][threadIdx.x >> 5] = q; sh[2][threadIdx.x >> 5] = p; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        double x = 0, z = 0, w = 0;
+        for (int i = 0; i < (int) (blockDim.x >> 5); ++i) { x += sh[0][i]; z += sh[1][i]; w += sh[2][i]; }
+        atomicAdd(acc + 0, x * x); atomicAdd(acc + 1, z); atomicAdd(acc + 2, w);
+    }
+}
+
+__global__ void k_shrink_offdiag(float * G, int n, float keep) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < (int64_t) n * n; i += (int64_t) gridDim.x * blockDim.x)
+        if (i / n != i % n) G[i] *= keep;
+}
+
 // ---------------------------------------------------------------- host
 
 // D (R x T, row major, rows contiguous over tokens) = E A' with E R x n and A T x n (both row major)
@@ -1199,6 +1257,39 @@ static int gemm_D(const float * dA, int64_t T, int n, const float * dE, int64_t 
 }
 
 static inline unsigned nblk(int64_t n, int t = 256) { return (unsigned) ((n + t - 1) / t); }
+
+// G (n x n, normalised by TO) of the T columns of B (n x T, column major: row-major T x n) shrunk to its diagonal
+static int shrink_gram(const float * dB, float * dG, int64_t T, int n, int64_t TO, bool verbose) {
+    double rho = 1.0;
+    if (T >= 2) {
+        const double kscale = (double) TO / (double) T;
+        double * dacc;
+        DA(dacc, 5 * sizeof(double));
+        CK(cudaMemset(dacc, 0, 5 * sizeof(double)));
+        k_lw_gram<<<nblk((int64_t) n * n), 256>>>(dG, n, dacc);
+        const int64_t tc = std::min<int64_t>(T, 8192);
+        float * dY;
+        DA(dY, (size_t) tc * n * 4);
+        const float one = 1.0f, zero = 0.0f;
+        for (int64_t t0 = 0; t0 < T; t0 += tc) {
+            const int64_t c = std::min(tc, T - t0);
+            CB(cublasSgemm(blas(), CUBLAS_OP_N, CUBLAS_OP_N, n, (int) c, n, &one, dG, n, dB + (size_t) t0 * n, n, &zero, dY, n));
+            k_lw_tok<<<(unsigned) c, 128>>>(dB + (size_t) t0 * n, dY, dG, n, kscale, dacc + 2);
+        }
+        double h[5];
+        CK(cudaMemcpy(h, dacc, sizeof(h), cudaMemcpyDeviceToHost));
+        dfree(dY); dfree(dacc);
+        const double k2 = kscale * kscale, Td = (double) T;
+        const double sumF = k2 * h[0], sumD = k2 * h[1];
+        const double var_all = (h[2] - 2.0 * kscale * h[3] + Td * sumF) / (Td * (Td - 1.0));
+        const double var_diag = h[4] / (Td * (Td - 1.0));
+        const double gamma = sumF - sumD;
+        if (gamma > 0) rho = std::min(1.0, std::max(0.0, (var_all - var_diag) / gamma));
+    }
+    if (verbose) fprintf(stderr, "optiq-engine: Gram matrix %d x %d from %lld tokens, shrinkage to the diagonal %.4f\n", n, n, (long long) T, rho);
+    if (rho > 0) k_shrink_offdiag<<<nblk((int64_t) n * n), 256>>>(dG, n, (float) (1.0 - rho));
+    return 0;
+}
 
 extern "C" int optiq_gemm_D(const float * A, int64_t T, int n, const float * E, int64_t R, const float * c, float * D, int device) {
     CK(cudaSetDevice(device));
@@ -1353,6 +1444,10 @@ extern "C" int optiq_engine_run(const optiq_slice * sl, void * blocks, optiq_rep
         }
         const float a = 1.0f / (float) TO;
         CB(cublasSgemm(blas(), CUBLAS_OP_N, CUBLAS_OP_T, n, n, (int) T, &a, dAc, n, dAc, n, &zero, dG, n));
+        // auto: only when the tokens cannot span the input space (T < n, G is singular); OPTIQ_SHRINK=always|never overrides
+        const char * shr = getenv("OPTIQ_SHRINK");
+        const bool do_shrink = shr ? !strcmp(shr, "always") : T < n;
+        if (do_shrink && shrink_gram(dAc, dG, T, n, TO, verbose)) return -1;
         if (keepA) { g_sh.id = sl->share_id; g_sh.dev = sl->device; g_sh.T = T; g_sh.n = n; g_sh.dA = dA; g_sh.dG = dG; }
     }
     // D buffer: chunks of rows over the slice tokens

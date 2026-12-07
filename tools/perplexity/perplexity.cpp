@@ -3,6 +3,8 @@
 #include "fit.h"
 #include "log.h"
 #include "llama.h"
+#include "llama-model.h"
+#include "ggml-backend.h"
 
 #include <algorithm>
 #include <array>
@@ -12,6 +14,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <string>
 #include <ctime>
 #include <fstream>
 #include <mutex>
@@ -2041,6 +2045,37 @@ int llama_perplexity(int argc, char ** argv) {
     if (ctx == nullptr) {
         LOG_ERR("%s: failed to create context\n", __func__);
         return 1;
+    }
+
+    // OPTIQ_SWAP_DIR: quantized rows <dir>/<tensor>.q (OPTIQ_SWAP_TYPE, default q4_K) replace the loaded tensors in place
+    if (const char * dir = getenv("OPTIQ_SWAP_DIR")) {
+        const char * tn = getenv("OPTIQ_SWAP_TYPE");
+        ggml_type type = GGML_TYPE_Q4_K;
+        for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+            if (tn && ggml_type_name((ggml_type) t) && !strcmp(tn, ggml_type_name((ggml_type) t))) { type = (ggml_type) t; }
+        }
+        int n_swapped = 0;
+        for (const auto & kv : llama_internal_get_tensor_map(model)) {
+            std::ifstream f(std::string(dir) + "/" + kv.first + ".q", std::ios::binary | std::ios::ate);
+            if (!f) { continue; }
+            ggml_tensor * t = kv.second;
+            std::vector<char> q((size_t) f.tellg());
+            f.seekg(0);
+            f.read(q.data(), q.size());
+            const size_t need = ggml_row_size(type, t->ne[0]) * t->ne[1] * t->ne[2];
+            if (q.size() != need || need > ggml_nbytes(t)) {
+                LOG_ERR("%s: swap %s: %zu bytes, expected %zu\n", __func__, kv.first.c_str(), q.size(), need);
+                return 1;
+            }
+            t->type  = type;
+            t->nb[0] = ggml_type_size(type);
+            t->nb[1] = ggml_row_size(type, t->ne[0]);
+            t->nb[2] = t->nb[1] * t->ne[1];
+            t->nb[3] = t->nb[2] * t->ne[2];
+            ggml_backend_tensor_set(t, q.data(), 0, q.size());
+            ++n_swapped;
+        }
+        LOG_INF("%s: swapped %d tensors from %s as %s\n", __func__, n_swapped, dir, ggml_type_name(type));
     }
 
     const int n_ctx_train = llama_model_n_ctx_train(model);

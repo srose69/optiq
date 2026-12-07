@@ -54,6 +54,9 @@ int optiq_engine_run(const optiq_slice * slice, void * blocks, optiq_report * re
 // frees the per-thread device state kept for share_id; call when a worker thread is done
 void optiq_engine_release(void);
 
+// gives the memory that the stream ordered pools of all devices keep after the frees back to the driver; call between stages
+void optiq_engine_trim(void);
+
 int optiq_device_count(void);
 
 // D [R][T] = c o (E A') on the GPU
