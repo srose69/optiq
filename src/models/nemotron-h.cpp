@@ -1,4 +1,5 @@
 #include "models.h"
+#include "optiq-cut.h"
 
 #include <algorithm> // std::max
 
@@ -206,7 +207,10 @@ llama_model_nemotron_h::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_out_ids = build_inp_out_ids();
     const bool extract_final_inp = (size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer];
 
-    for (int il = 0; il < n_layer; ++il) {
+    const optiq_cut cut = optiq_cut::from_env();
+    inpL = cut.enter(ctx0, inpL);
+
+    for (int il = cut.first; il < cut.end(n_layer); ++il) {
         res->t_layer_inp[il] = inpL;
 
         struct ggml_tensor * inpSA = inpL;
@@ -236,6 +240,9 @@ llama_model_nemotron_h::graph::graph(const llm_graph_params & params) :
 
         // input for next layer
         inpL = cur;
+    }
+    if (cut.leave(gf, res, inpL)) {
+        return;
     }
 
     cur = inpL;

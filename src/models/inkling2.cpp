@@ -1,4 +1,5 @@
 #include "models.h"
+#include "optiq-cut.h"
 #include "../llama-memory-hybrid-iswa.h"
 
 void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
@@ -471,10 +472,16 @@ llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_
     ggml_tensor * cur = build_inputs();
 
     std::vector<ggml_tensor *> blocks;
-    for (int il = 0; il < n_layer; ++il) {
+    const optiq_cut cut = optiq_cut::from_env();
+    cut.enter_blocks(ctx0, cur, blocks, (int) hparams.attn_res_block_size);
+    cur = cut.enter(ctx0, cur);
+    for (int il = cut.first; il < cut.end(n_layer); ++il) {
         // DSpark target features: the partial block at the layer input
         res->t_layer_inp[il] = cur;
         cur = build_layer(il, il, cur, blocks);
+    }
+    if (cut.leave(gf, res, cur)) {
+        return;
     }
 
     build_output(cur, blocks);

@@ -1,4 +1,5 @@
 #include "models.h"
+#include "optiq-cut.h"
 #include "llama-impl.h"
 
 void llama_model_gemma4::load_arch_hparams(llama_model_loader & ml) {
@@ -218,13 +219,16 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
         inp_per_layer = project_per_layer_inputs(inpL, inp_per_layer);
     }
 
+    const optiq_cut cut = optiq_cut::from_env();
+    inpL = cut.enter(ctx0, inpL);                 // after the per-layer inputs, which are made from the embeddings
+
     const bool needs_unmasked_nextn =
         cparams.embeddings_nextn && !cparams.embeddings_nextn_masked;
 
     // KV-shared layers do not write to the KV cache, so prune non-output token rows before the first KV-shared layer
     bool prune_shared = !needs_unmasked_nextn &&
                         hparams.n_layer_kv_from_start > 0 && hparams.n_layer_kv_from_start < n_layer &&
-                        !cparams.embeddings;
+                        !cparams.embeddings && !cut.active();
     for (int il = (int) hparams.n_layer_kv_from_start; prune_shared && il <= n_layer; ++il) {
         prune_shared = !cparams.embeddings_layer_inp[il];
     }
@@ -235,7 +239,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_prune_keep = nullptr;
     ggml_tensor * inp_out_ids = prune_shared ? nullptr : build_inp_out_ids();
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = cut.first; il < cut.end(n_layer); ++il) {
         if (prune_shared && il == (int) hparams.n_layer_kv_from_start) {
             ggml_tensor * full     = inp_attn->self_attn_mask.raw;
             ggml_tensor * full_swa = inp_attn->self_attn_mask_swa.raw;
@@ -473,6 +477,9 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
 
         // input for next layer
         inpL = cur;
+    }
+    if (cut.leave(gf, res, inpL)) {
+        return;
     }
     cur = inpL;
     if (prune_shared) {

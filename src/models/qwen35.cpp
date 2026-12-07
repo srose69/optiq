@@ -1,4 +1,5 @@
 #include "models.h"
+#include "optiq-cut.h"
 #include "llama-memory-recurrent.h"
 
 void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
@@ -170,8 +171,11 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    const optiq_cut cut = optiq_cut::from_env();
+    inpL = cut.enter(ctx0, inpL);
+
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = cut.first; il < cut.end(n_layer); ++il) {
         res->t_layer_inp[il] = inpL;
 
         ggml_tensor * inpSA = inpL;
@@ -219,6 +223,9 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
 
         // Input for next layer
         inpL = cur;
+    }
+    if (cut.leave(gf, res, inpL)) {
+        return;
     }
     cur = inpL;
 
