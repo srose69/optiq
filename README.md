@@ -1,7 +1,7 @@
 # OptiQ
 
 OptiQ quantizes the rows of a weight matrix so that the **output of the layer** stays close to the bf16 output on real
-activations, and does it directly on the structure of the ggml K-quants (4-bit codes, sub-block multipliers, fp16
+activations, and does it directly on the structure of the ggml K-quants (codes, sub-block multipliers, fp16
 super-block scales). It is a GPU search, not a closed-form rounding rule: every candidate move is scored on the exact
 empirical distribution of the output error over a sample set of tokens.
 
@@ -225,9 +225,11 @@ value: the relative difference is $`10^{-14}`$ in the runs below.
 `optiq-layer` loads the model once and quantizes layer by layer.
 
 1. **Sample set.** The protected set is the whole vocabulary, not a corpus (a corpus is a special case of it, and tokens
-   cannot be weighted by frequency). `--ol-seqs` sequences of tokens drawn uniformly from the vocabulary (control and
-   end-of-generation tokens excluded, BOS in front) plus `--ol-chunks` chunks of a text file, all of length `-c`. Every position of every
-   sequence is one sample of the state the layer sees. With 100 + 20 sequences of 512 this is 61 440 tokens.
+   cannot be weighted by frequency). Sequences of tokens cut from a stream of random permutations of the vocabulary (control and
+   end-of-generation tokens excluded, BOS in front), so every token of it appears once before any token appears twice; by default
+   there are enough of them to cover the whole vocabulary once (`--ol-seqs N` sets a number of your own), plus `--ol-chunks` chunks of a text
+   file, all of length `-c`. Every position of every sequence is one sample of the state the layer sees. For a vocabulary of 65 536 tokens and
+   chunks of 512 this is 128 random sequences, with 20 chunks of text 148 sequences, 75 776 tokens.
 2. **Carried stream.** The target of a row is the bf16 weights applied to the inputs the layer really gets. The
    residual stream entering layer $`L`$ is the output of the already quantized layer $`L-1`$
    (the graph is cut with `QS_START` / `QS_STOP`; the stream is injected over the `hc_init` node). Layers
@@ -274,6 +276,7 @@ after the loop); with the variables unset nothing changes.
 | `qwen35`, `qwen35moe` | Qwen3.5, Qwen3.6 | qkv / z / beta / alpha (gated delta net) or q / k / v (attention); `ssm_out`, `attn_output`; gate and up (dense, experts, shared expert); `ffn_down`; **group** |
 | `nemotron_h`, `nemotron_h_moe` | Nemotron 3 Nano, Nemotron 3.5 | `ssm_in`, attention q / k / v, `ffn_up`, `ffn_latent_down`, `ffn_up_shexp`; `ssm_out`, `attn_output`, `ffn_down`, `ffn_up_exps`; **group** (`ffn_down_exps`, `ffn_down_shexp`); `ffn_latent_up` |
 | `inkling2`, `inkling2_loop` | Inkling 2 (Mini is a looped model) | q, k, v, relative-position, sink and gate projections, K / V convolution projections; `attn_output`; `ffn_gate_up_exps`; **group** (`ffn_down_exps`) |
+| `lfm2`, `lfm2moe`, `lfm3` | Liquid LFM2, LFM2.5, LFM3 | short convolution `in_proj` or attention q / k / v (and the head gate `attn_gate` of `lfm3`); `shortconv.out_proj`, `attn_output`; gate and up (dense, experts); `ffn_down`; **group** (`ffn_down_exps`, no shared expert) |
 | `gemma4` | Gemma 4 | q / k / v; `attn_output`; gate and up (dense branch, experts); `ffn_down`; **group** (`ffn_down_exps`, no shared expert); per-layer embedding gate and projection |
 
 Details that follow from the models:
@@ -422,20 +425,119 @@ ARCH=89 ./build.sh      # CUDA for a given compute capability
 CUDA=0 ./build.sh       # CPU only (the engine and optiq-layer need CUDA)
 ```
 
-Needs cmake, a C++17 compiler and the CUDA toolkit. Binaries land in `build/bin`. Models are passed as files
+Needs cmake, a C++17 compiler and the CUDA toolkit (and Python with the `gguf-py` of this tree for the recipe helper).
+Binaries land in `build/bin`: `llama-quantize`, `llama-imatrix`, `llama-perplexity`, `llama-gguf-split`, `optiq-layer`,
+`optiq-stage`, `optiq-fmt-test`. To rebuild only what OptiQ needs:
+`cmake --build build -j --target llama-quantize optiq-layer optiq-stage llama-perplexity`. Models are passed as files
 (`-hf` downloads are disabled).
+
+### Step by step
+
+The whole way from nothing to a GGUF that is measured against the stock one. The example is LFM2.5-350M-Base (a small
+model: the search takes about a minute on one GPU); for another model change the names and the number of the last layer.
+
+**Step 0. Build** (once).
+
+```
+git clone https://github.com/srose69/optiq && cd optiq
+./build.sh
+export PATH=$PWD/build/bin:$PATH        # llama-quantize, optiq-layer, llama-perplexity ... from here on
+```
+
+**Step 1. The model as a bf16 GGUF.** Download one or convert one:
+
+```
+hf download unsloth/LFM2.5-8B-A1B-GGUF LFM2.5-8B-A1B-BF16.gguf --local-dir models      # a ready bf16 GGUF
+python convert_hf_to_gguf.py /path/to/hf-model --outtype bf16 --outfile models/model-bf16.gguf    # or your own
+```
+
+Check that the architecture is one OptiQ knows (the list is in [Architectures](#architectures)):
+
+```
+python gguf-py/gguf/scripts/gguf_dump.py --no-tensors models/model-bf16.gguf | grep general.architecture
+#  general.architecture = 'lfm2'
+```
+
+**Step 2. Two texts** from [Pansophia](https://huggingface.co/datasets/kernovantresearch/pansophia), an open calibration corpus of 626 subdomains of 30 datasets and 42 languages: a blend for the search
+(step 4) and its held-out set for the measurement (step 6). The held-out rows are never in a blend by construction, so the measured text is one the search has not seen:
+
+```python
+from datasets import load_dataset
+def write(config, split, path):
+    ds = load_dataset("kernovantresearch/pansophia", config, split=split)
+    open(path, "w", encoding="utf8").write("\n\n".join(ds["text"]) + "\n")      # ds["text_chatml"] for ChatML
+write("balanced-10mb", "train", "pansophia.txt")           # the search, step 4 (other blends and sizes: 1 to 100 MB)
+write("heldout", "test", "pansophia-heldout.txt")          # the measurement, step 6
+```
+
+**Step 3. The recipe**: the type of every tensor. Pick one:
+
+```
+# a. what stock llama-quantize would do for a format (Q4_K_M here); same options as you will give in step 5
+llama-quantize --dry-run --recipe-out recipe.yaml models/model-bf16.gguf Q4_K_M
+# b. the exact recipe of a quantized file you want to match (unsloth UD-*, for example): straight from the Hugging Face
+#    repository, only the header of the file is read (8 MB of 5 GB), nothing is downloaded; a local path works too
+python tools/optiq/recipe/gguf-to-recipe.py hf://unsloth/LFM2.5-8B-A1B-GGUF/LFM2.5-8B-A1B-UD-Q4_K_XL.gguf > recipe.yaml
+# c. a sample from recipes/, or your own: copy one and edit the types by hand
+```
+
+Open `recipe.yaml`: one line per tensor, `type` is what you get and `method` says who quantizes it: `optiq` is searched
+by OptiQ, `plain` goes through ggml, `keep` stays as it is. Change a type by editing the line.
+
+**Step 4. The search**, layer by layer (the slow step). The default sample set is the whole vocabulary once (random sequences, as many as cover it) and 100 chunks of
+the text (`--ol-chunks 100`). The search takes the first chunks of its file and `llama-perplexity --chunks N` the first chunks of its own, so the search text and the measured text
+must be different files: Pansophia's blends and its held-out set are. On one 48 GB GPU a whole model takes about a minute for 350M parameters, four minutes for 1.7B and eight minutes for an 8B MoE
+with `--ol-seqs 100 --ol-chunks 20`.
+
+```
+optiq-layer -m models/model-bf16.gguf -f pansophia.txt -c 512 -ngl 99 \
+    --ol-model models/model-bf16.gguf --ol-recipe recipe.yaml
+```
+
+All layers of the model are searched and the result goes to the directory `rows/` (`--ol-from`, `--ol-to` and `--ol-out`
+change that, you do not need them). A model in several files gets every file as `-m` (the first) and as a separate
+`--ol-model`. `CUDA_VISIBLE_DEVICES=0` keeps it on one card (otherwise all cards are used). You see one line per tensor
+(`blk.3.ffn_up.weight rows ... mean kappa2 ...`) and `layer N done in ... s` per layer. The result is in `rows/`: one
+`<tensor>.q` per searched tensor and `rows/optiq.yaml`, the recipe of what was actually searched. A model can be searched in parts:
+the runs into the same `rows/` (`--ol-from 0 --ol-to 19`, then `--ol-from 20 --ol-to 39`) are merged in `rows/optiq.yaml`.
+
+**Step 5. The GGUF.** The same `llama-quantize` as in step 3a, with the recipe and the rows:
+
+```
+llama-quantize --recipe recipe.yaml --optiq-dir rows models/model-bf16.gguf model-optiq Q4_K_M
+#  -> model-optiq-Q4_K_M.gguf   (the format is added to the name; with --keep-split: model-optiq-Q4_K_M-00001-of-0000N.gguf)
+```
+
+It prints `OptiQ rows (q4_K)` on every tensor that took the rows from step 4, the others are quantized by ggml. Every
+option of `llama-quantize` works (`--imatrix`, `--tensor-type`, `--keep-split`, `--override-kv`, ...).
+
+**Step 6. Measure it** against the bf16 model, the stock file next to it:
+
+```
+W=pansophia-heldout.txt
+llama-perplexity -m models/model-bf16.gguf -f $W -c 512 -ngl 99 --chunks 20 --kl-divergence-base base.kld
+llama-perplexity -m model-optiq-Q4_K_M.gguf -f $W -c 512 -ngl 99 --chunks 20 --kl-divergence-base base.kld --kl-divergence
+llama-perplexity -m stock-Q4_K_M.gguf       -f $W -c 512 -ngl 99 --chunks 20 --kl-divergence-base base.kld --kl-divergence
+```
+
+Look at `Mean KLD`, `99.9% KLD`, `RMS Δp` and `Same top p` at the end of the last two runs (lower KLD is closer to bf16).
+A quantized layer range can also be measured without a GGUF, see *Evaluating the result* below.
+
+The sections below describe every option and the details of each step.
 
 **Whole model, layer by layer**
 
 ```
-optiq-layer -m model-bf16-00001-of-00003.gguf -f wiki.test.raw -c 512 -ngl 99 \
+optiq-layer -m model-bf16-00001-of-00003.gguf -f pansophia.txt -c 512 -ngl 99 \
     --ol-model model-bf16-00001-of-00003.gguf --ol-model model-bf16-00002-of-00003.gguf --ol-model model-bf16-00003-of-00003.gguf \
-    --ol-from 0 --ol-to 39 --ol-seqs 400 --ol-chunks 100 --ol-type q4_K --ol-out q
+    --ol-chunks 100 --ol-type q4_K
 ```
 
 `-m` loads the model for the forward passes; `--ol-model` lists every shard again for the weight reader of the engine.
-`--ol-par N` decodes N sequences per batch (default 4), `--ol-seed` the random sample set, `--ol-device` one GPU
-(default all). `--ol-no-quant --ol-dir dir` only captures the stage inputs to `dir/L<layer>.s<stage>/` for analysis.
+`--ol-from` and `--ol-to` are the first and the last layer (default: the whole model), `--ol-out` the directory of the
+results (default `rows`). `--ol-type` is the type of the run (q2_K ... q6_K and q4_0, q4_1, q5_0, q5_1, q8_0; default q4_K); `--ol-recipe` gives a
+type per tensor instead (below). `--ol-par N` decodes N sequences per batch (default 4), `--ol-seed` the random sample
+set, `--ol-device` one GPU (default all; `CUDA_VISIBLE_DEVICES=0` keeps a small model on one card). `--ol-no-quant --ol-dir dir` only captures the stage inputs to `dir/L<layer>.s<stage>/` for analysis.
 
 **One stage from dumped inputs**
 
@@ -465,14 +567,16 @@ optiq-stage --model ... --layer 0 --out out --baseline plain|imat [--imatrix ima
 **A quantized GGUF, like the vanilla one.** `llama-quantize` writes the file (also in shards, with `--keep-split`) and
 OptiQ supplies the rows of the tensors it searched; everything else goes through the vanilla rules, so every option of
 `llama-quantize` (the ftype mixes, `--tensor-type`, `--tensor-type-file`, `--imatrix`, `--target-bpw`, ...) works as before.
-The types of the tensors come from a **recipe**, a YAML file:
+The types of the tensors come from a **recipe**, a YAML file. The recipe of a stock file that is already quantized
+(unsloth's `UD-*`, for example) is read off the file by `python tools/optiq/recipe/gguf-to-recipe.py <file> > recipe.yaml`,
+where the file is a path or `hf://<owner>/<repo>/<file>.gguf` (the header only is fetched, by range requests; `HF_TOKEN` for a
+private repository), and OptiQ then quantizes with exactly its types:
 
 ```
 # 1. the recipe the vanilla rules give (a dry run); edit it if you like
 llama-quantize --dry-run --recipe-out recipe.yaml [options] model-bf16.gguf Q4_K_M
 # 2. OptiQ searches the tensors of the recipe that are marked method: optiq (K types and q4_0 ... q8_0)
-optiq-layer -m model-bf16.gguf -f wiki.test.raw -c 512 -ngl 99 --ol-model model-bf16.gguf \
-    --ol-from 0 --ol-to 39 --ol-recipe recipe.yaml --ol-out rows
+optiq-layer -m model-bf16.gguf -f pansophia.txt -c 512 -ngl 99 --ol-model model-bf16.gguf --ol-recipe recipe.yaml
 # 3. the GGUF: the rows of OptiQ where there are any, the vanilla quantization elsewhere (same options as in 1)
 llama-quantize --optiq-dir rows [options] model-bf16.gguf model-Q4_K_M.gguf Q4_K_M
 ```
@@ -495,8 +599,9 @@ OptiQ does not search (the embeddings, the output head, the routers, the MTP blo
 The size of the file equals that of the vanilla quantization with the same recipe.
 
 **Name and metadata of the export.** The name of the file ends with its format, which is where the Hugging Face parser
-looks for it: whatever output name is given gets `-<FTYPE>` (if it does not end with it already) and `.gguf`, so
-`model-optiq-mixed` becomes `model-optiq-mixed-Q4_K_M.gguf`, and with `--keep-split` the shards are
+looks for it: whatever output name is given gets `-<FTYPE>` (if it does not end with it already, or with a format label of
+its own such as `Q4_K_XL`) and `.gguf`, so `model-optiq-mixed` becomes `model-optiq-mixed-Q4_K_M.gguf` and
+`model-OptiQ-Q4_K_XL` stays `model-OptiQ-Q4_K_XL.gguf` (`general.file_type` is still that of the ftype given), and with `--keep-split` the shards are
 `model-optiq-mixed-Q4_K_M-00001-of-0000N.gguf`. The file carries the vanilla metadata (`general.file_type`,
 `general.quantization_version`, the imatrix keys with file names only) and, from the rows of OptiQ,
 
@@ -521,7 +626,7 @@ with zero channels, which only this build reads (`llama-quantize` warns). The po
 divergence of the quantized layers are measured without assembling a GGUF:
 
 ```
-OPTIQ_SWAP_DIR=q OPTIQ_SWAP_TYPE=q4_K llama-perplexity -m model-bf16.gguf -f wiki.test.raw -c 512 -ngl 99 \
+OPTIQ_SWAP_DIR=rows OPTIQ_SWAP_TYPE=q4_K llama-perplexity -m model-bf16.gguf -f pansophia-heldout.txt -c 512 -ngl 99 \
     --chunks 200 --kl-divergence-base base.kld --kl-divergence
 ```
 
@@ -535,8 +640,8 @@ evaluated layer range by layer range.
 python convert_hf_to_gguf.py /path/to/hf-model --outtype bf16 --outfile model-bf16.gguf
 llama-imatrix -m model-bf16.gguf -f calib.txt -c 1024 -ngl 99 --no-ppl -o imatrix.gguf
 llama-quantize --dry-run --imatrix imatrix.gguf --tensor-type-file recipe.txt model-bf16.gguf out.gguf IQ3_XXS
-llama-perplexity -m model-bf16.gguf -f wiki.test.raw -c 512 -ngl 99 --chunks 200 --kl-divergence-base base.kld
-llama-perplexity -m out.gguf        -f wiki.test.raw -c 512 -ngl 99 --chunks 200 --kl-divergence-base base.kld --kl-divergence
+llama-perplexity -m model-bf16.gguf -f pansophia-heldout.txt -c 512 -ngl 99 --chunks 200 --kl-divergence-base base.kld
+llama-perplexity -m out.gguf        -f pansophia-heldout.txt -c 512 -ngl 99 --chunks 200 --kl-divergence-base base.kld --kl-divergence
 ```
 
 `--tensor-type` patterns are regexes; the first match wins.
@@ -548,8 +653,9 @@ llama-perplexity -m out.gguf        -f wiki.test.raw -c 512 -ngl 99 --chunks 200
 | `ggml/`, `src/`, `common/`, `vendor/`, … | trimmed llama.cpp: ggml (core, CPU, CUDA), libllama, common, vendor; `quantize`, `imatrix`, `perplexity`, `gguf-split` |
 | `tools/optiq/stage` | `optiq-engine.cu` (the GPU search), `optiq-fmt.h` (K-quant block layouts), `optiq-stage.cpp` (per-stage driver, output groups, prefetch), `optiq-fmt-test` |
 | `tools/optiq/layer` | `optiq-layer`: capture, stage order, carried stream, swap into the model |
-| `tools/optiq/recipe` | `recipe-yaml.h`: the YAML recipe, read by `llama-quantize` and `optiq-layer` |
-| `tools/optiq/arch` | one folder per architecture (`qwen4exp`, `qwen35`, `nemotron_h`, `gemma4`) with its stage table and graph nodes; `registry.cpp` lists them |
+| `tools/optiq/recipe` | `recipe-yaml.h`: the YAML recipe, read by `llama-quantize` and `optiq-layer`; `gguf-to-recipe.py`: the recipe of an already quantized GGUF |
+| `recipes` | sample recipes (the stock `Q4_K_M` of two LFM models, the exact `UD-Q4_K_XL` of LFM2.5-8B-A1B) |
+| `tools/optiq/arch` | one folder per architecture (`qwen4exp`, `qwen35`, `nemotron_h`, `lfm`, `gemma4`) with its stage table and graph nodes; `registry.cpp` lists them |
 | `tools/optiq/layer-sweep`, `layer-sens`, `err-dump`, `act-stats` | analysis: per-layer type selection with a carried stream, KLD sensitivity of a layer to output noise, element-wise error dumps, activation statistics |
 
 `optiq-layer` cuts the graph with `QS_START` / `QS_STOP` through `src/models/optiq-cut.h`, wired into the graph builders
@@ -585,6 +691,7 @@ These relax checks for the analysis tools and are not meant for upstream.
 - Every architecture runs through the layer driver end to end on a real model, all stages in graph order, and the rows
   load back into `llama-perplexity` through `OPTIQ_SWAP_DIR`: Qwen3.8 (layer 0), Qwen3.5-4B and 9B (layers 0-3),
   Qwen3.5-35B-A3B (0-3), Nemotron 3 Nano 4B with padded rows (0-5), Nemotron 3.5 Lightning 30B-A3B (0-4), Gemma 4 E2B with
-  shared KV (13-17), Gemma 4 26B-A4B (0-2) and Inkling 2 Mini, a looped model (5-8).
+  shared KV (13-17), Gemma 4 26B-A4B (0-2) and Inkling 2 Mini, a looped model (5-8). The LFM models were run whole,
+  all layers, with the export.
 
 Upstream llama.cpp is MIT licensed (`LICENSE`); the OptiQ code follows it.

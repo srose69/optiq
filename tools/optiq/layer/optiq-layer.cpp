@@ -2,14 +2,14 @@
 // layer, the inputs of every stage are captured in memory (nothing goes through files), several sequences are decoded
 // in one batch, and the quantized tensors are swapped into the loaded model, so nothing is reloaded between stages and layers
 //
-// usage: optiq-layer -m shard1.gguf -f wiki.test.raw -c 512 -ngl 99 --ol-model shard1 [--ol-model shard2 ...]
-//            [--ol-from 0] [--ol-to <last layer>] [--ol-seqs 400] [--ol-chunks 100] [--ol-out rows] [--ol-seed 1] [--ol-par 4]
+// usage: optiq-layer -m shard1.gguf -f pansophia.txt -c 512 -ngl 99 --ol-model shard1 [--ol-model shard2 ...]
+//            [--ol-from 0] [--ol-to <last layer>] [--ol-seqs <the whole vocabulary>] [--ol-chunks 100] [--ol-out rows] [--ol-seed 1] [--ol-par 4]
 //            [--ol-type q2_K|q3_K|q4_K|q5_K|q6_K|q4_0|q4_1|q5_0|q5_1|q8_0]   the quantization type (q4_K)
 //            [--ol-recipe recipe.yaml]   the type and method of every tensor (llama-quantize --recipe-out writes one)
 //            [--ol-no-quant --ol-dir dir]   only capture: the inputs of every stage are written to <dir>/L<layer>.s<stage>/
 //
-// the sample set is ol-seqs sequences of tokens drawn uniformly from the vocabulary (control tokens excluded, BOS in
-// front) and ol-chunks chunks of the text file; every position of every sequence is one sample of the state the
+// the sample set is sequences of tokens cut from random permutations of the vocabulary (control tokens excluded, BOS in
+// front; by default enough of them for every token to appear once, ol-seqs for a number of your own) and ol-chunks chunks of the text file; every position of every sequence is one sample of the state the
 // layer sees. ol-par sequences are decoded together (one batch of ol-par * c tokens, a sequence id each). For every
 // layer the stages of optiq_run_stage run in graph order; before a stage the layer is run over the whole sample set with
 // the earlier stages already swapped in, which captures the inputs of the stage, and the graph is stopped as soon as the
@@ -276,7 +276,7 @@ int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
     setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1);
 
-    int from = 0, to = -1, n_seqs = 400, n_chunks = 100, seed = 1, device = -1, par = 4;   // device -1: all devices
+    int from = 0, to = -1, n_seqs = 0, n_chunks = 100, seed = 1, device = -1, par = 4;   // device -1: all devices
     bool quantize = true;
     std::string dir = "/dev/shm/ol", out = "rows", qtype_name = "q4_K", recipe_path;
     std::vector<char *> args;
@@ -389,12 +389,25 @@ int main(int argc, char ** argv) {
                 usable.push_back(t);
             }
         }
+        // the random sequences are cut from a stream of random permutations of the vocabulary, so every token of it appears once
+        // before any token appears twice; without --ol-seqs there are as many sequences as cover the whole vocabulary
         std::mt19937_64 rng(seed);
-        std::uniform_int_distribution<size_t> pick(0, usable.size() - 1);
+        if (n_seqs <= 0) {
+            n_seqs = (int) ((usable.size() + per - 1) / per);
+        }
+        std::vector<llama_token> perm = usable;
+        size_t at = perm.size();
+        auto next_token = [&]() {
+            if (at == perm.size()) {
+                std::shuffle(perm.begin(), perm.end(), rng);
+                at = 0;
+            }
+            return perm[at++];
+        };
         for (int s = 0; s < n_seqs; ++s) {
             std::vector<llama_token> c(per);
             for (auto & t : c) {
-                t = usable[pick(rng)];
+                t = next_token();
             }
             chunks.push_back(std::move(c));
         }
