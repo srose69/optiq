@@ -10,6 +10,12 @@ The tree is a trimmed llama.cpp (upstream commit `8e821c7`, CPU and CUDA backend
 to a model family (its stages, the nodes of its graph, the layer cut) is a small per-architecture entry, see
 [Architectures](#architectures).
 
+**Relation to GPTQ.** GPTQ and OptiQ start from the same object. The squared output error of a row is $`e^\top G e`$, with $`G`$ the Gram
+matrix of the inputs, which GPTQ calls the Hessian of the layer's reconstruction error. GPTQ rounds the columns of a weight one after another
+on a uniform integer grid and passes each rounding error on to the columns still to come. OptiQ keeps $`G`$ and searches the parameters of the ggml
+K-quants directly (codes, sub-block multipliers, fp16 scales), scoring every move on the exact empirical distribution of the output error and not
+only on its second moment, so the worst tokens are protected as well. The result is an ordinary GGUF.
+
 - [What it optimises](#what-it-optimises)
 - [The search](#the-search)
 - [Output groups: the MoE down projection](#output-groups-the-moe-down-projection)
