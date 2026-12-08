@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <regex>
 #include <signal.h>
 #include <unordered_map>
 
@@ -103,7 +104,11 @@ static std::string export_name(std::string name, const std::string & ftype, bool
     const std::string low  = lower(name);
     const bool has = low.size() > tail.size() && low.compare(low.size() - tail.size(), tail.size(), tail) == 0 &&
                      (low[low.size() - tail.size() - 1] == '-' || low[low.size() - tail.size() - 1] == '.');
-    if (!has) {
+    // a name that already ends with a format label of its own (model-Q4_K_XL, model-IQ3_S, model-bf16) is kept
+    static const std::regex label("(i?q[0-9]+(_[a-z0-9]+)*|bf16|f16|f32)");
+    const size_t dash = low.find_last_of('-');
+    const bool labelled = dash != std::string::npos && std::regex_match(low.substr(dash + 1), label);
+    if (!has && !labelled) {
         name += "-" + ftype;
     }
     return keep_split ? name : name + ext;
