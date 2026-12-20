@@ -4,8 +4,8 @@
 # See the repository LICENSING.md for mathematical and third-party material.
 
 """The recipe of an existing quantized GGUF: the type of every tensor of the file, as the YAML that llama-quantize --recipe and
-optiq-layer --ol-recipe read. The weights of the layers (blk.*) in a K type or q4_0 ... q8_0 are method optiq, the other
-quantized tensors plain, the f32 and f16 tensors keep.
+optiq-layer --ol-recipe read. Layer matrices (blk.*) in a supported search format use method optiq. Other quantized
+tensors use plain, and f32, f16 and bf16 tensors use keep.
 
 The file is a path, an URL, or a file of a Hugging Face repository as hf://<owner>/<repo>/<file>[@<revision>]. Only the
 header of the file is read (the metadata and the tensor table, a few MB, by HTTP range requests), the weights are not
@@ -23,7 +23,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "gguf-py"))
 from gguf import GGMLQuantizationType  # noqa: E402
 
-SEARCHED = {"Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0"}
+SEARCHED = {
+    "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0",
+    "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_NL", "IQ4_XS", "MXFP4",
+}
 KEPT = {"F32", "F16", "BF16"}
 CHUNK = 4 << 20
 

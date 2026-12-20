@@ -3484,18 +3484,19 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     if (params->recipe_out) {
         std::ofstream rf(params->recipe_out);
         if (!rf) { throw std::runtime_error(format("cannot write the recipe %s", params->recipe_out)); }
-        rf << "# OptiQ recipe: the type and the method of every tensor (method: optiq = the OptiQ search, the K types and q4_0 ... q8_0;\n"
+        rf << "# OptiQ recipe: the type and the method of every tensor (method: optiq = search supported layer matrices;\n"
            << "# plain = ggml quantization; keep = the tensor stays as it is)\n"
            << "version: 1\ndefault_type: " << ggml_type_name(default_type) << "\ntensors:\n";
         for (size_t i = 0; i < tensors.size(); ++i) {
             const ggml_tensor * t = tensors[i]->tensor;
             const ggml_type tt = metadata[i].target_type;
-            const bool is_k = tt == GGML_TYPE_Q2_K || tt == GGML_TYPE_Q3_K || tt == GGML_TYPE_Q4_K || tt == GGML_TYPE_Q5_K || tt == GGML_TYPE_Q6_K ||
-                              tt == GGML_TYPE_Q4_0 || tt == GGML_TYPE_Q4_1 || tt == GGML_TYPE_Q5_0 || tt == GGML_TYPE_Q5_1 || tt == GGML_TYPE_Q8_0 ||
-                              tt == GGML_TYPE_IQ4_NL || tt == GGML_TYPE_IQ4_XS || tt == GGML_TYPE_IQ2_XXS || tt == GGML_TYPE_IQ2_XS ||
-                              tt == GGML_TYPE_IQ2_S || tt == GGML_TYPE_IQ3_XXS || tt == GGML_TYPE_IQ3_S;   // what OptiQ searches
+            const bool searchable =
+                tt == GGML_TYPE_Q2_K || tt == GGML_TYPE_Q3_K || tt == GGML_TYPE_Q4_K || tt == GGML_TYPE_Q5_K || tt == GGML_TYPE_Q6_K ||
+                tt == GGML_TYPE_Q4_0 || tt == GGML_TYPE_Q4_1 || tt == GGML_TYPE_Q5_0 || tt == GGML_TYPE_Q5_1 || tt == GGML_TYPE_Q8_0 ||
+                tt == GGML_TYPE_IQ4_NL || tt == GGML_TYPE_IQ4_XS || tt == GGML_TYPE_IQ2_XXS || tt == GGML_TYPE_IQ2_XS ||
+                tt == GGML_TYPE_IQ2_S || tt == GGML_TYPE_IQ3_XXS || tt == GGML_TYPE_IQ3_S || tt == GGML_TYPE_MXFP4;
             const bool quantizes = tt != t->type;
-            const bool eligible = is_k && ggml_n_dims(t) >= 2 && strncmp(t->name, "blk.", 4) == 0;      // the weights of the layers
+            const bool eligible = searchable && ggml_n_dims(t) >= 2 && strncmp(t->name, "blk.", 4) == 0;
             const char * method = !quantizes ? "keep" : (eligible ? "optiq" : "plain");
             rf << "  - {name: " << t->name << ", type: " << ggml_type_name(tt) << ", method: " << method << ", shape: ";
             for (int d = 0; d < ggml_n_dims(t); ++d) { rf << (d ? "x" : "") << t->ne[d]; }
