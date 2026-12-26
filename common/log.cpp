@@ -1,5 +1,6 @@
 #include "common.h"
 #include "log.h"
+#include "log-time.h"
 #include "json.h"
 
 #include <chrono>
@@ -124,14 +125,9 @@ struct common_log_entry {
 
         if (level != GGML_LOG_LEVEL_NONE && level != GGML_LOG_LEVEL_CONT && prefix) {
             if (timestamp) {
-                // [M.s.ms.us]
-                fprintf(fcur, "%s%d.%02d.%03d.%03d%s ",
-                        g_col[COMMON_LOG_COL_BLUE],
-                        (int) (timestamp / 1000000 / 60),
-                        (int) (timestamp / 1000000 % 60),
-                        (int) (timestamp / 1000 % 1000),
-                        (int) (timestamp % 1000),
-                        g_col[COMMON_LOG_COL_DEFAULT]);
+                char elapsed[32];
+                format_log_elapsed(elapsed, sizeof(elapsed), timestamp / 1000);
+                fprintf(fcur, "%s%s%s  ", g_col[COMMON_LOG_COL_BLUE], elapsed, g_col[COMMON_LOG_COL_DEFAULT]);
             }
 
             switch (level) {

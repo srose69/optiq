@@ -27,4 +27,6 @@ static const optiq_arch optiq_arch_lfm = {
         { "attn_k", "attn_k_norm", optiq_norm_layout::key },
     },
     false, {}, { "attn_output", "shortconv.out_proj" }, { "ffn_down" }, { "shortconv.conv" },
+    false, false, {}, "",
+    { { "ffn_gate", "ffn_up", optiq_act::silu }, { "ffn_gate_exps", "ffn_up_exps", optiq_act::silu } },
 };

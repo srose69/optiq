@@ -51,6 +51,7 @@
 #include <thread>
 #include <type_traits>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 struct wtensor {
@@ -103,6 +104,9 @@ void optiq_set_imatrix(const void * imatrix) { g_imatrix = static_cast<const com
 static const optiq_arch * g_arch = nullptr;     // the architecture of the model: its stages and graph nodes
 
 void optiq_set_arch(const optiq_arch * a) { g_arch = a; }
+
+static float g_relu_clamp = 0.0f;
+void optiq_set_relu_clamp(float limit) { g_relu_clamp = limit; }
 
 // the tensors the loaded model has (the layer driver sets it): a weight of the model that the weight files do not hold is an
 // error, not something to skip
@@ -512,7 +516,7 @@ static std::shared_ptr<dumpf> get_dump(optiq_dumps & D, const std::string & name
     return d;
 }
 
-// The vanilla reference of the stage being run (optiq_run_stage sets it, null without): the dumps of the same nodes taken on the bf16 model
+// The vanilla reference of the stage being run (optiq_run_stage_buffered sets it, null without): the dumps of the same nodes taken on the bf16 model
 // from the stream it would have without the quantization of the layers before this one, in bf16
 static const optiq_dumps * g_ref = nullptr;
 
@@ -760,9 +764,6 @@ static std::shared_ptr<const optiq_buffer<uint8_t>> first_tokens(int64_t T, cons
 struct sink {
     std::map<std::string, optiq_buffer<uint8_t>> * mem = nullptr;
     std::string dir;
-    std::map<std::string, std::vector<uint8_t>> * legacy = nullptr;
-    size_t legacy_bytes = 0;
-    ~sink() { if (legacy_bytes) optiq_storage_detail::unclaim(legacy_bytes); }
 };
 
 static void write_file(const std::string & path, const void * p, size_t n);
@@ -770,20 +771,6 @@ static void write_file(const std::string & path, const void * p, size_t n);
 static void emit(sink & k, const std::string & name, optiq_buffer<uint8_t> && q) {
     if (!k.dir.empty()) write_file(k.dir + "/" + name + ".q", q.data(), q.size());
     if (k.mem) (*k.mem)[name] = std::move(q);
-    if (k.legacy) {
-        // The legacy vector API is counted like the budgeted rows. The copy is made, the budgeted `q` is released, and only
-        // then the copy is claimed: one instance of the rows in the budget at a time, never both.
-        auto & dst = (*k.legacy)[name];
-        const size_t bytes = q.size();
-        if (dst.capacity() < bytes) {
-            std::vector<uint8_t> next(q.begin(), q.end());
-            q.clear();
-            if (!optiq_storage_detail::claim_evicting(bytes)) throw std::bad_alloc();
-            dst.swap(next);
-            k.legacy_bytes += bytes;
-        } else if (!bytes) { dst.clear(); q.clear(); }
-        else { dst.assign(q.begin(), q.end()); q.clear(); }
-    }
 }
 
 static void quantize_rows(const float * x, int64_t nrow, int64_t n, const float * imat, optiq_buffer<uint8_t> & out, int qt) {
@@ -832,7 +819,16 @@ static void write_file(const std::string & path, const void * p, size_t n) {
 struct result {
     optiq_buffer<uint8_t> blocks;
     optiq_report rep{};
+    std::vector<float> row_dmax;
 };
+
+// Median of the per-row peaks, over all rows searched, including split slices.
+static double median_peak(std::vector<float> & peaks) {
+    if (peaks.empty()) return 0.0;
+    const auto mid = peaks.begin() + peaks.size() / 2;
+    std::nth_element(peaks.begin(), mid, peaks.end());
+    return peaks.size() % 2 ? *mid : (double(*mid) + *std::max_element(peaks.begin(), mid)) / 2;
+}
 
 static std::vector<float> diag_m2(const float * A, int64_t T, int n, const optiq_activation_source * source = nullptr,
                                   const uint16_t * A16 = nullptr);
@@ -948,7 +944,7 @@ static starts_t make_starts(const std::string & name, int64_t expert, int64_t wi
 
 static std::vector<float> diag_m2(const float * A, int64_t T, int n, const optiq_activation_source * source, const uint16_t * A16) {
     std::vector<double> s(n, 0);
-    optiq_progress progress("CPU input moments n=" + std::to_string(n), T, size_t(T) * n * 4 >= (size_t(1) << 30), "tokens");
+    optiq_progress progress("CPU", "input moments n=" + std::to_string(n), T, size_t(T) * n * 4 >= (size_t(1) << 30), "tokens");
     std::mutex mu;
     par_for(T, [&](int64_t b, int64_t e) {
         std::vector<double> loc(n, 0);
@@ -990,30 +986,68 @@ static bool is_iquant(int qt) {
     }
 }
 
+// A dense slice that does not fit the workspace of its device runs as two halves of its rows, one after the other, and each half again
+// when it must: the rows are independent, the Gram matrix and the inputs stay on the device between the parts (share_id). Pull groups
+// are not cut. The report of the parts is merged. A group slice or a slice of one group is not cut.
+static int run_rows_fitting(const optiq_slice & sl, uint8_t * blocks, size_t rb, int64_t unit, optiq_report * rep) {
+    optiq_report first{};
+    const int rc = optiq_engine_run(&sl, blocks, &first);
+    if (rc != OPTIQ_ENGINE_SHORT || sl.group || sl.nrow < 2 * unit) {
+        *rep = first;
+        return rc;
+    }
+    const int64_t r0 = (sl.nrow / unit / 2) * unit, r1 = sl.nrow - r0;
+    fprintf(stderr, "optiq-stage: %lld rows do not fit the workspace of GPU %d, run as %lld and %lld\n", (long long) sl.nrow, sl.device, (long long) r0, (long long) r1);
+    optiq_report lo{}, hi{};
+    optiq_slice a = sl, b = sl;
+    const void * starts_a[2] = { sl.starts[0], sl.starts[1] };
+    const void * starts_b[2] = { static_cast<const uint8_t *>(sl.starts[0]) + r0 * rb, static_cast<const uint8_t *>(sl.starts[1]) + r0 * rb };
+    a.nrow = r0; a.starts = starts_a;
+    b.nrow = r1; b.starts = starts_b; b.x = sl.x + (size_t) r0 * sl.n;
+    optiq_factor factor_b{};                          // (the rows of the sibling of a pair follow the rows of the slice)
+    if (sl.factor) { factor_b = *sl.factor; if (factor_b.sib) factor_b.sib += (size_t) r0 * sl.n; b.factor = &factor_b; }
+    if (sl.S) b.S = sl.S + r0;
+    if (sl.pull_groups) b.pull_groups = sl.pull_groups + r0 / unit;
+    if (sl.row_dmax) b.row_dmax = sl.row_dmax + r0;
+    int rc_a = run_rows_fitting(a, blocks, rb, unit, &lo);
+    if (rc_a) return rc_a;
+    const int rc_b = run_rows_fitting(b, blocks + r0 * rb, rb, unit, &hi);
+    if (rc_b) return rc_b;
+    merge_report(lo, hi);
+    *rep = lo;
+    return 0;
+}
+
 // one slice against its own output on one device
-static bool run_slice(const float * x, int64_t R, int n, const inputs & in, const starts_t & st, result & res, double & secs, int device, int qt) {
+static bool run_slice(const float * x, int64_t R, int n, const inputs & in, const starts_t & st, result & res, double & secs, int device, int qt,
+                      const optiq_factor * factor = nullptr) {
     const void * starts[2] = { st.mse(), st.plain };
     optiq_slice sl{};
+    sl.factor = factor;
     sl.x = x; sl.nrow = R; sl.n = n; sl.A = in.A ? in.A->data() : nullptr; sl.A16 = in.A16 ? in.A16->data() : nullptr;
     sl.Ad = in.Ad ? in.Ad->data() : nullptr; sl.first = in.first ? in.first->data() : nullptr; sl.T = in.T;
     sl.S = in.S ? in.S->data() : nullptr; sl.S_ld = R;
     sl.pull_head = in.pull_head; sl.pull_rms_eps = in.pull_rms_eps;
     sl.pull_groups = in.pull_groups.empty() ? nullptr : in.pull_groups.data();
     sl.starts = starts; sl.n_starts = (is_iquant(qt) || st.mse() == st.plain) ? 1 : 2; sl.device = device; sl.share_id = in.id; sl.type = oq_type_of(qt);
+    res.row_dmax.resize(R);
+    sl.row_dmax = res.row_dmax.data();
     res.blocks.resize(ggml_row_size((ggml_type) qt, n) * R);
     auto t0 = std::chrono::steady_clock::now();
-    const int rc = optiq_engine_run(&sl, res.blocks.data(), &res.rep);
-    secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const int rc = run_rows_fitting(sl, res.blocks.data(), ggml_row_size((ggml_type) qt, n), in.pull_head > 0 ? in.pull_head : 1, &res.rep);
+    secs =std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return rc == 0;
 }
 
 // a big tensor: its rows are independent, every device takes a share of them
-static bool run_split(const float * x, int64_t R, int n, const inputs & in, const starts_t & st, result & res, double & secs, const std::vector<int> & devs, int qt) {
+static bool run_split(const float * x, int64_t R, int n, const inputs & in, const starts_t & st, result & res, double & secs, const std::vector<int> & devs, int qt,
+                      const optiq_factor * factor = nullptr) {
     const int64_t unit = in.pull_head > 0 ? in.pull_head : 1;
     const int64_t nd = std::min<int64_t>(devs.size(), R / unit);
-    if (nd < 2 || R < 256) return run_slice(x, R, n, in, st, res, secs, devs[0], qt);
+    if (nd < 2 || R < 256) return run_slice(x, R, n, in, st, res, secs, devs[0], qt, factor);
     const size_t rb = ggml_row_size((ggml_type) qt, n);
     res.blocks.resize(rb * R);
+    res.row_dmax.resize(R);
     uint8_t * const blocks_ptr = res.blocks.data();
     std::vector<optiq_report> reps(nd);
     std::vector<int> rcs(nd, 0);
@@ -1024,6 +1058,8 @@ static bool run_split(const float * x, int64_t R, int n, const inputs & in, cons
         const int64_t r0 = (R / unit * d / nd) * unit, r1 = (R / unit * (d + 1) / nd) * unit;
         const void * starts[2] = { st.mse() + r0 * rb, st.plain + r0 * rb };
         optiq_slice sl{};
+        optiq_factor part{};                                 // (the rows of the sibling of a pair follow the rows of the share)
+        if (factor) { part = *factor; if (part.sib) part.sib += (size_t) r0 * n; sl.factor = &part; }
         sl.x = x + (size_t) r0 * n; sl.nrow = r1 - r0; sl.n = n; sl.A = in.A ? in.A->data() : nullptr; sl.A16 = in.A16 ? in.A16->data() : nullptr;
         sl.Ad = in.Ad ? in.Ad->data() : nullptr;
         sl.first = in.first ? in.first->data() : nullptr; sl.T = in.T;
@@ -1031,7 +1067,8 @@ static bool run_split(const float * x, int64_t R, int n, const inputs & in, cons
         sl.pull_head = in.pull_head; sl.pull_rms_eps = in.pull_rms_eps;
         sl.pull_groups = in.pull_groups.empty() ? nullptr : in.pull_groups.data() + r0 / unit;
         sl.starts = starts; sl.n_starts = (is_iquant(qt) || st.mse() == st.plain) ? 1 : 2; sl.device = devs[d]; sl.type = oq_type_of(qt);
-        try { rcs[d] = optiq_engine_run(&sl, blocks_ptr + r0 * rb, &reps[d]); }
+        sl.row_dmax = res.row_dmax.data() + r0;
+        try { rcs[d] = run_rows_fitting(sl, blocks_ptr + r0 * rb, rb, unit, &reps[d]); }
         catch (const std::exception & e) { fprintf(stderr, "tensor worker: %s\n", e.what()); rcs[d] = -1; }
         catch (...) { fprintf(stderr, "tensor worker failed\n"); rcs[d] = -1; }
         optiq_engine_release();
@@ -1043,11 +1080,28 @@ static bool run_split(const float * x, int64_t R, int n, const inputs & in, cons
     return true;
 }
 
-static void report(const std::string & name, const char * what, const optiq_report & r, int64_t rows, double secs) {
+static std::string quality_counts(int64_t rows, int64_t broken, int64_t start_broken = -1) {
+    char count[48];
+    if (start_broken >= 0) std::snprintf(count, sizeof(count), "%lld -> %lld", (long long) start_broken, (long long) broken);
+    else std::snprintf(count, sizeof(count), "%lld", (long long) broken);
+    char text[96];
+    std::snprintf(text, sizeof(text), "rows %8lld | broken %12s", (long long) rows, count);
+    return text;
+}
+
+static std::string quality_metrics(double k2, double peak, double median) {
+    char text[128];
+    std::snprintf(text, sizeof(text), "kappa2 %10.4e | max|D|/t %7.3f | med|D|/t %7.3f", k2, peak, median);
+    return text;
+}
+
+static void report(const std::string & name, const char * what, const optiq_report & r, double median, int64_t rows, double secs) {
+    const std::string label = *what ? name + " / " + what : name;
+    const auto counts = quality_counts(rows, r.end_broken, r.start_broken);
+    const auto metrics = quality_metrics(r.k2 / std::max<int64_t>(rows, 1), r.dmax, median);
     optiq_log::write(stdout, "tensor", optiq_log::tone::complete,
-        "%s%s%s | rows %lld | broken %lld -> %lld | kappa2 %.4e | max|D|/t %.3f | passes %d | J batches %d | %.1fs",
-        name.c_str(), *what ? " / " : "", what, (long long) rows, (long long) r.start_broken, (long long) r.end_broken,
-        r.k2 / std::max<int64_t>(rows, 1), r.dmax, r.passes, r.j_iters, secs);
+        "%-36s | %s\n%s | %6.1fs | passes %3d | J %3d",
+        label.c_str(), counts.c_str(), metrics.c_str(), secs, r.passes, r.j_iters);
 }
 
 struct item {
@@ -1094,10 +1148,48 @@ static int run_plain_stage(const std::vector<std::string> & bases, const std::st
         items.push_back(std::move(it));
     }
     if (items.empty()) return 0;
+    // BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
+    // The activation after the projections of a feed-forward block (arch.h). The output of the block reads the channel r through h_r = act(g_r) u_r (a gated pair) or
+    // h_r = act(u_r), so the error of a row of the gate or of the up reaches it multiplied by a factor of the row and the token (the derivative of h with respect to
+    // that projection, optiq-engine.h). A tensor that has a link is scored through that factor, where its tokens open the activation, instead of at its own output; a gated
+    // pair needs both of its tensors in this stage (the factor of the one reads the pre-activation of the other), and an up with no gate stands alone.
+    // END mathematical exposition.
+    struct act_link { optiq_act act = optiq_act::silu; int role = OQ_ROLE_ALONE; int sibling = -1; bool on = false; };
+    std::vector<act_link> links(items.size());
+    // off unless asked for (OPTIQ_ACT_FACTOR=1): on LFM the output error of the block falls 1.3% (the gate and the up alone 3.7%) at three times the time of their stages
+    const char * act_setting = getenv("OPTIQ_ACT_FACTOR");
+    if (g_arch && act_setting && !strcmp(act_setting, "1")) {
+        auto base_of = [&](const item & it) { return it.w.name.substr(L.size(), it.w.name.size() - L.size() - std::strlen(".weight")); };
+        for (const auto & a : g_arch->activations) {
+            int iu = -1, ig = -1;
+            for (size_t i = 0; i < items.size(); ++i) {
+                const std::string b = base_of(items[i]);
+                if (b == a.up) iu = (int) i;
+                else if (!a.gate.empty() && b == a.gate) ig = (int) i;
+            }
+            if (iu < 0) continue;
+            if (a.gate.empty()) { links[(size_t) iu] = { a.act, OQ_ROLE_ALONE, -1, true }; continue; }
+            if (ig < 0 || items[(size_t) ig].w.ne0 != items[(size_t) iu].w.ne0 || items[(size_t) ig].w.ne1 != items[(size_t) iu].w.ne1 ||
+                items[(size_t) ig].w.ne2 != items[(size_t) iu].w.ne2) continue;
+            links[(size_t) ig] = { a.act, OQ_ROLE_GATE, iu, true };
+            links[(size_t) iu] = { a.act, OQ_ROLE_UP, ig, true };
+        }
+    }
+    auto engine_act = [](optiq_act a) {
+        switch (a) {
+            case optiq_act::gelu:     return (int) OQ_ACT_GELU;
+            case optiq_act::gelu_erf: return (int) OQ_ACT_GELU_ERF;
+            case optiq_act::relu:     return (int) OQ_ACT_RELU;
+            case optiq_act::relu_sqr: return (int) OQ_ACT_RELU_SQR;
+            default:                  return (int) OQ_ACT_SILU;
+        }
+    };
     // single tensors; the ones fed by the same dump (gate and up of the shared expert) share inputs, A and its Gram matrix
     std::map<const dumpf *, std::shared_ptr<inputs>> shared;
     for (item & it : items) {
         if (it.w.ne2 != 1) continue;
+        const size_t idx = size_t(&it - items.data());
+        optiq_progress tensor_progress("tensor", it.w.name, 2, true, "");
         const int n = (int) it.w.ne0;
         auto & inp = shared[it.d.get()];
         if (!inp) {
@@ -1111,7 +1203,7 @@ static int run_plain_stage(const std::vector<std::string> & bases, const std::st
         inp->pull_head = inp->Ad && head > 0 && it.w.ne1 % head == 0 ? head : 0;
         inp->pull_rms_eps = geometry != D.pull.end() ? geometry->second.rms_eps : 0;
         inp->pull_groups = inp->pull_head ? geometry->second.groups : std::vector<uint8_t>{};
-        if (inp->pull_head) {
+        if (inp->pull_head && optiq_log::full()) {
             const int64_t total = it.w.ne1 / head;
             const int64_t active = inp->pull_groups.empty() ? total : std::count_if(inp->pull_groups.begin(), inp->pull_groups.begin() + total, [](uint8_t x) { return x != 0; });
             fprintf(stderr, "%s: reference-ray pull on %lld/%lld normalized groups of width %d, epsilon %.3g\n", it.w.name.c_str(),
@@ -1121,10 +1213,22 @@ static int run_plain_stage(const std::vector<std::string> & bases, const std::st
         starts_t st;
         if (it.pw->current) st.plain = it.pw->plain_rows().data();
         else st = make_starts(it.w.name, 0, it.w.ne0_orig, it.w.data.data(), it.w.ne1, n, *inp, it.pw->plain_rows().data(), it.qt);
+        tensor_progress.set(1);
+        if (optiq_log::full() || inp->T >= 100000) tensor_progress.stop();
         result res;
         double secs;
-        if (!run_split(it.w.data.data(), it.w.ne1, n, *inp, st, res, secs, devs, it.qt)) { fprintf(stderr, "engine failed on %s\n", it.w.name.c_str()); return 1; }
-        report(it.w.name, "", res.rep, it.w.ne1, secs);
+        // through the activation: the factor of its rows and tokens, with the rows of the other tensor of its pair (a stream drift S and a ray pull are not with it)
+        optiq_factor fac{};
+        optiq_buffer<float> sib_rows;
+        const optiq_factor * facp = nullptr;
+        if (links[idx].on && inp->T > 0 && !inp->S && inp->pull_head == 0) {
+            fac.act = engine_act(links[idx].act); fac.role = links[idx].role; fac.limit = g_relu_clamp;
+            if (links[idx].sibling >= 0) fac.sib = items[(size_t) links[idx].sibling].w.expert(0, sib_rows);
+            facp = &fac;
+        }
+        if (!run_split(it.w.data.data(), it.w.ne1, n, *inp, st, res, secs, devs, it.qt, facp)) { fprintf(stderr, "engine failed on %s\n", it.w.name.c_str()); return 1; }
+        tensor_progress.finish();
+        report(it.w.name, facp ? "through the activation" : "", res.rep, median_peak(res.row_dmax), it.w.ne1, secs);
         it.all_q = std::move(res.blocks);
     }
     // experts: a pool of workers, four per device; a worker takes an expert and does all the expert tensors of the stage
@@ -1161,6 +1265,7 @@ static int run_plain_stage(const std::vector<std::string> & bases, const std::st
         std::map<const dumpf *, std::shared_ptr<const optiq_buffer<uint16_t>>> edelta;
         for (int i : ex) if (!edelta.count(items[i].d.get())) edelta[items[i].d.get()] = make_delta(*items[i].d, items[i].w.name);
         std::vector<optiq_report> tot(items.size());
+        std::vector<std::vector<float>> peaks(items.size());
         std::vector<double> esecs(items.size(), 0.0);
         // seconds the workers spend per phase, all workers added (OPTIQ_PROFILE)
         std::atomic<long long> ph_gather{0}, ph_inputs{0}, ph_starts{0}, ph_engine{0};
@@ -1169,7 +1274,7 @@ static int run_plain_stage(const std::vector<std::string> & bases, const std::st
         std::atomic<int64_t> next{0}, done{0};
         std::atomic<bool> failed{false};
         const auto t_all = std::chrono::steady_clock::now();
-        optiq_progress expert_progress(L + "experts", E, true, "experts");
+        optiq_progress expert_progress("L" + L.substr(4, L.size() - 5) + "/MoE", "expert projections", E, true, "experts");
         auto work = [&](int widx) {
             const int dev = devs[widx % devs.size()];
             while (!failed) {
@@ -1228,9 +1333,18 @@ static int run_plain_stage(const std::vector<std::string> & bases, const std::st
                     const auto te0 = std::chrono::steady_clock::now();
                     result res;
                     double secs = 0;
+                    // through the activation (the rows of this expert of the other tensor of its pair are the sibling)
+                    optiq_factor fac{};
+                    optiq_buffer<float> sib_rows;
+                    const optiq_factor * facp = nullptr;
+                    if (links[(size_t) i].on && inp->T > 0) {
+                        fac.act = engine_act(links[(size_t) i].act); fac.role = links[(size_t) i].role; fac.limit = g_relu_clamp;
+                        if (links[(size_t) i].sibling >= 0) fac.sib = items[(size_t) links[(size_t) i].sibling].w.expert(e, sib_rows);
+                        facp = &fac;
+                    }
                     if (inp->T == 0) {
                         res.blocks.assign(st.plain, st.plain + rbytes);   // an expert the sample set never reached
-                    } else if (!run_slice(x, R, n, *inp, st, res, secs, dev, it.qt)) {
+                    } else if (!run_slice(x, R, n, *inp, st, res, secs, dev, it.qt, facp)) {
                         fprintf(stderr, "engine failed on %s expert %lld\n", it.w.name.c_str(), (long long) e);
                         failed = true;
                         break;
@@ -1238,7 +1352,10 @@ static int run_plain_stage(const std::vector<std::string> & bases, const std::st
                     ph_engine += us(te0, std::chrono::steady_clock::now());
                     memcpy(expert_out[i] + (size_t) e * R * ggml_row_size((ggml_type) it.qt, n), res.blocks.data(), res.blocks.size());
                     std::lock_guard<std::mutex> lk(mu);
-                    if (inp->T > 0) merge_report(tot[i], res.rep);
+                    if (inp->T > 0) {
+                        merge_report(tot[i], res.rep);
+                        peaks[i].insert(peaks[i].end(), res.row_dmax.begin(), res.row_dmax.end());
+                    }
                     esecs[i] += secs;
                 }
                 ++done;
@@ -1263,7 +1380,7 @@ static int run_plain_stage(const std::vector<std::string> & bases, const std::st
         if (getenv("OPTIQ_PROFILE"))
             fprintf(stderr, "experts: wall %.1f s; worker seconds: gather %.1f, moments %.1f, starts %.1f, engine call %.1f (%zu workers)\n", wall,
                     ph_gather / 1e6, ph_inputs / 1e6, ph_starts / 1e6, ph_engine / 1e6, th.size());
-        for (int i : ex) report(items[i].w.name, "experts", tot[i], items[i].w.ne1 * items[i].w.ne2, wall);
+        for (int i : ex) report(items[i].w.name, links[(size_t) i].on ? "experts through the activation" : "experts", tot[i], median_peak(peaks[i]), items[i].w.ne1 * items[i].w.ne2, wall);
     }
     optiq_engine_release();                 // the shared A and Gram matrix of this thread
     for (item & it : items) emit(out, it.w.name, std::move(it.all_q));
@@ -1361,7 +1478,7 @@ static int run_group_stage(const std::string & L, const optiq_stage & st, const 
         }
     }
     auto token_of = [&](int64_t t) -> int64_t { return folded ? D.loop_tokens[t] : t; };
-    if (!sparse && getenv("OPTIQ_VERBOSE")) {
+    if (!sparse && optiq_log::verbose()) {
         auto nf = [](const auto & v) { int64_t c = 0; for (float x : v) c += !std::isfinite(x); return c; };
         if (!dd->Xb.empty() || (has_sh && !ds->Xb.empty())) {     // bf16 captures: an exponent of all ones is an inf or a nan
             auto nf16 = [](const optiq_buffer<uint16_t> & v) { int64_t c = 0; for (uint16_t h : v) c += (h & 0x7f80u) == 0x7f80u; return c; };
@@ -1824,6 +1941,7 @@ static int run_group_stage(const std::string & L, const optiq_stage & st, const 
         (long long) E, has_sh ? 1 : 0, (long long) S, (long long) nd);
     struct sweep_stat { double k2 = 0, dmax = 0, secs = 0; int64_t brk = 0, sb = 0, eb = 0; };
     std::vector<std::array<sweep_stat, 2>> stat(S);
+    std::array<std::vector<float>, 2> peaks{std::vector<float>(R), std::vector<float>(R)};
     std::atomic<bool> failed{false};
     const auto t_all = std::chrono::steady_clock::now();
     const double t_load = std::chrono::duration<double>(t_all - t_enter).count();
@@ -1831,12 +1949,12 @@ static int run_group_stage(const std::string & L, const optiq_stage & st, const 
     // work visits, not neurons or distinct experts; build/search costs differ.
     std::array<std::atomic<int64_t>, 4> phase_done;
     for (auto & phase : phase_done) phase.store(0);
-    optiq_progress group_progress(group_scope, S * M * 4, true, "", 0, [&] {
+    optiq_progress group_progress(group_scope, "", S * M * 4, true, "", 0, [&] {
         const char * names[] = {ref_ok ? "reference" : "signal", "starts", "search 1/2", "search 2/2"};
         std::string text;
         for (int i = 0; i < 4; ++i) {
             char percent[32];
-            std::snprintf(percent, sizeof(percent), " %.0f%%", 100.0 * double(phase_done[i].load()) / double(S * M));
+            std::snprintf(percent, sizeof(percent), " %3.0f%%", 100.0 * double(phase_done[i].load()) / double(S * M));
             if (i) text += " | ";
             text += names[i]; text += percent;
         }
@@ -2200,7 +2318,9 @@ static int run_group_stage(const std::string & L, const optiq_stage & st, const 
             for (int64_t r = 0; r < Rs; ++r) {
                 st.k2 += s2[r] / (double) GT;
                 st.brk += mx[r] > tsig[r];
-                st.dmax = std::max(st.dmax, mx[r] / tsig[r]);
+                const double peak = mx[r] / std::max<double>(tsig[r], 1e-30);
+                peaks[sweep][r0 + r] = float(peak);
+                st.dmax = std::max(st.dmax, peak);
             }
             st.sb = tot.start_broken; st.eb = tot.end_broken; st.secs = secs_tot;
         }
@@ -2230,9 +2350,12 @@ static int run_group_stage(const std::string & L, const optiq_stage & st, const 
             const sweep_stat & st = stat[si][sweep];
             k2 += st.k2; brk += st.brk; sb += st.sb; eb += st.eb; dmax = std::max(dmax, st.dmax); secs = std::max(secs, st.secs);
         }
+        const auto counts = quality_counts(R, brk);
+        const auto metrics = quality_metrics(k2 / R, dmax, median_peak(peaks[sweep]));
+        const std::string label = "search " + std::to_string(sweep + 1) + "/2";
         optiq_log::write(stdout, group_scope, optiq_log::tone::complete,
-            "search %d/2 | output rows %lld | broken %lld | kappa2 %.4e | max|D|/t %.3f | expert-row checks broken %lld -> %lld | %.1fs",
-            sweep + 1, (long long) R, (long long) brk, k2 / R, dmax, (long long) sb, (long long) eb, secs);
+            "%-36s | %s\n%s | %6.1fs\nexpert rows broken %lld -> %lld",
+            label.c_str(), counts.c_str(), metrics.c_str(), secs, (long long) sb, (long long) eb);
     }
     optiq_log::write(stdout, group_scope, optiq_log::tone::complete, "done | load %.1fs | build + search %.1fs", t_load,
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count());
@@ -2242,6 +2365,264 @@ static int run_group_stage(const std::string & L, const optiq_stage & st, const 
     } else if (!name_sh.empty()) {
         if (run_plain_stage({ st.weights[1] }, L, devs, D, out)) return 1;
     }
+    return 0;
+}
+
+// BEGIN mathematical exposition (OptiQ-RG-1.0, Section 3, copyright 2026 Ivan K).
+// The values of a gated delta product (a stage with `gdp`; the weights of src/models/optiq-gdp.h): the r updates of a token add their values into the
+// state of a head, and what the layer takes from the token is, per head and channel c of the value, the sum over the updates j of
+//     gamma[j][h][t] * silu'(z[j][h][c][t]) * sum_tau w[j][h][c][tau] (a_{t - tau} . e[j][h][c])
+// (gamma: the weight of the update, silu' and the taps w: the activation and the convolution of the channel, a: the input of the projection, e: the error of the row).
+// The updates are the members of one output group of V channels per head, as the experts of a MoE: the group is searched the same way (a pass that makes it
+// of the vanilla members and one that adds the quantized ones, then two sweeps of members, each against the rest of the group), with the taps and the factor of the
+// row in the engine. The errors of the updates of a channel may cancel on the output: the rows of different updates are searched against each other.
+// END mathematical exposition.
+static int run_gdp_value_stage(const std::string & L, const optiq_stage & st, const std::vector<int> & devs, optiq_dumps & D, sink & out) {
+    const std::string name = L + st.weights[0] + ".weight";
+    if (!wanted(name)) return 0;
+    auto pw = take_tensor(name);
+    if (!pw) {
+        if (must_have(name)) { fprintf(stderr, "%s is in the model but not in the weight files (--ol-model lists every shard)\n", name.c_str()); return 1; }
+        return 0;
+    }
+    const auto & geo = D.gdp;
+    const auto conv = D.writer_conv.find("ssm_conv1d");
+    auto dd = get_dump(D, name);
+    const auto git = D.mem.find("gdp_gamma"), sit = D.mem.find("gdp_silu_v");
+    if (!dd || git == D.mem.end() || sit == D.mem.end() || conv == D.writer_conv.end() || geo.heads <= 0 || geo.updates <= 0 || geo.width <= 0) {
+        fprintf(stderr, "%s: the dumps of the values of the gated delta product are missing\n", name.c_str());
+        return 1;
+    }
+    const wtensor & w = pw->w;
+    const int n = (int) w.ne0;
+    pad_dump(*dd, n);
+    const int64_t H = geo.heads, Rr = geo.updates, V = geo.width, RT = Rr * H * V;
+    const int K = (int) conv->second.K;
+    const optiq_dump & gq = *git->second, & sq = *sit->second;
+    const int64_t T = (int64_t) (dd->rows_values() / (size_t) n);
+    const int64_t seq = g_seq_len;
+    if (w.ne1 != RT || w.ne2 != 1 || K < 1 || K > 8 || geo.first_channel + RT > conv->second.channels || int64_t(conv->second.taps.size()) != K * conv->second.channels ||
+        gq.C != H * Rr || int64_t(gq.rows_values() / size_t(gq.C)) != T || sq.C != RT || int64_t(sq.rows_values() / size_t(sq.C)) != T || (seq > 0 && T % seq)) {
+        fprintf(stderr, "%s: the geometry of the values of the gated delta product does not match the dumps (rows %lld, updates %lld, heads %lld, width %lld, taps %d, tokens %lld)\n",
+                name.c_str(), (long long) w.ne1, (long long) Rr, (long long) H, (long long) V, K, (long long) T);
+        return 1;
+    }
+    // The paired capture stores Aq - Av in BF16. Use it with Aq to recover the vanilla projection, with the
+    // vanilla gamma and SiLU derivative applied after convolution. Also accept a stored, unpaired Av.
+    const std::shared_ptr<optiq_dump> rdd = ref_dump(name, n), rg = ref_find("gdp_gamma"), rs = ref_find("gdp_silu_v");
+    const size_t input_values = size_t(T) * n;
+    const bool paired_ref = rdd && rdd->C == n && rdd->delta.size() == input_values;
+    const bool stored_ref = rdd && rdd->C == n && !rdd->segmented_reference && rdd->Xh.size() == input_values;
+    const bool ref_ok = (paired_ref || stored_ref) && rg && rs && rg->C == gq.C && rg->rows_values() == gq.rows_values() &&
+                        rs->C == sq.C && rs->rows_values() == sq.rows_values();
+    if (g_ref && !ref_ok) fprintf(stderr, "%s: the vanilla reference of the values does not match the dumps: fitted without the pull\n", name.c_str());
+    auto at = [](const optiq_dump & d, int64_t t, int64_t c) -> float {
+        const size_t i = size_t(t * d.C + c);
+        return d.Xb.empty() ? static_cast<const optiq_buffer<float> &>(d.X)[i] : optiq_dump::widen(static_cast<const optiq_buffer<uint16_t> &>(d.Xb)[i]);
+    };
+    const float * A = dd->Xb.empty() ? static_cast<const optiq_buffer<float> &>(dd->X).data() : nullptr;
+    const uint16_t * A16 = dd->Xb.empty() ? nullptr : static_cast<const optiq_buffer<uint16_t> &>(dd->Xb).data();
+    const uint16_t * Ad = ref_ok && paired_ref ? std::as_const(rdd->delta).data() : nullptr;
+    const uint16_t * R16 = ref_ok && !paired_ref ? std::as_const(rdd->Xh).data() : nullptr;
+    const int qt = pw->qt;
+    const size_t rb = ggml_row_size((ggml_type) qt, n);
+    // the start of a member: the stock quantizer with the importance of the calibration text, or the second moments of the inputs
+    const std::vector<float> imat = imatrix_columns(name, 0, w.ne0_orig, n);
+    const std::vector<float> moments = imat.empty() ? diag_m2(A, T, n, nullptr, A16) : std::vector<float>();
+    std::vector<int64_t> first;
+    if (seq > 0) for (int64_t t = 0; t < T; t += seq) first.push_back(t);
+    std::vector<int32_t> ident;
+    ident.resize(size_t(T));
+    for (int64_t t = 0; t < T; ++t) ident[(size_t) t] = (int32_t) t;
+    optiq_buffer<uint8_t> all_q(pw->plain_rows().size());
+    struct sweep_stat { double k2 = 0, dmax = 0; int64_t brk = 0; };
+    std::array<sweep_stat, 2> agg;
+    std::array<std::vector<float>, 2> peaks{std::vector<float>(H * V), std::vector<float>(H * V)};
+    std::array<double, 3> worker_seconds{};
+    std::mutex mu;
+    std::atomic<int64_t> next_head{0};
+    std::atomic<bool> failed{false};
+    const std::string scope = "L" + L.substr(4, L.size() - 5) + "/GDP";
+    optiq_log::write(stderr, scope, optiq_log::tone::label, "%lld heads x %lld updates x %lld channels, %d taps | %lld GPUs | build 2 passes + search 2 sweeps",
+        (long long) H, (long long) Rr, (long long) V, K, (long long) devs.size());
+    // progress by the unit of work, as the MoE groups: a head x an update in each of four phases (the vanilla group, the start, two sweeps), with the share of every
+    // phase and the heads that are done, so that it moves with every member and not once in a few minutes
+    std::array<std::atomic<int64_t>, 4> phase_done;
+    for (auto & phase : phase_done) phase.store(0);
+    std::atomic<int64_t> heads_done{0};
+    optiq_progress heads_progress(scope, "", H * Rr * 4, true, "", 0, [&] {
+        const char * names[] = { ref_ok ? "reference" : "signal", "starts", "search 1/2", "search 2/2" };
+        std::string text;
+        for (int i = 0; i < 4; ++i) {
+            char percent[32];
+            std::snprintf(percent, sizeof(percent), " %3.0f%%", 100.0 * double(phase_done[(size_t) i].load()) / double(H * Rr));
+            if (i) text += " | ";
+            text += names[i]; text += percent;
+        }
+        char heads[48];
+        std::snprintf(heads, sizeof(heads), " | heads %*lld/%lld", int(std::to_string(H).size()), (long long) heads_done.load(), (long long) H);
+        return text + heads;
+    });
+    auto visit_done = [&](int phase) { ++phase_done[(size_t) phase]; heads_progress.advance(); };
+    const auto t_all = std::chrono::steady_clock::now();
+    auto head_worker = [&](int device) {
+        using clock = std::chrono::steady_clock;
+        std::array<double, 3> elapsed{};
+        struct memb {
+            std::vector<float> cq, cr, tapw, rq, rv, xown;
+            optiq_buffer<uint8_t> cur;
+            const float * x = nullptr;
+            int64_t rho0 = 0;
+        };
+        std::vector<memb> M;
+        M.resize(size_t(Rr));
+        std::vector<float> tsig;
+        tsig.resize(size_t(V));
+        for (;;) {
+            const int64_t h = next_head++;
+            if (h >= H || failed) break;
+            const auto build_start = clock::now();
+            for (int64_t j = 0; j < Rr; ++j) {
+                memb & m = M[(size_t) j];
+                m.rho0 = (j * H + h) * V;                         // the rows of the update j of the head h: contiguous
+                if (!w.data.empty()) m.x = static_cast<const optiq_buffer<float> &>(w.data).data() + (size_t) m.rho0 * n;
+                else { m.xown.resize((size_t) V * n); w.rows(0, m.rho0, V, m.xown.data()); m.x = m.xown.data(); }
+                m.cq.resize((size_t) T); m.cr.assign(ref_ok ? (size_t) T : 0, 0.0f);
+                m.rq.resize((size_t) V * T); m.rv.assign(ref_ok ? (size_t) V * T : 0, 0.0f);
+                for (int64_t t = 0; t < T; ++t) {
+                    m.cq[(size_t) t] = at(gq, t, j * H + h);
+                    if (ref_ok) m.cr[(size_t) t] = at(*rg, t, j * H + h);
+                }
+                // [channel][token] from the rows of tokens, on all cores (a head is V x T values, read strided)
+                par_for(V, [&](int64_t c0, int64_t c1) {
+                    for (int64_t c = c0; c < c1; ++c) for (int64_t t = 0; t < T; ++t) {
+                        m.rq[(size_t) (c * T + t)] = at(sq, t, m.rho0 + c);
+                        if (ref_ok) m.rv[(size_t) (c * T + t)] = at(*rs, t, m.rho0 + c);
+                    }
+                }, 4);
+                // the taps of the channel of every row: w[tau] on the token t - tau is the entry K - 1 - tau of its row of the convolution
+                m.tapw.resize((size_t) V * K);
+                for (int64_t c = 0; c < V; ++c) for (int k = 0; k < K; ++k)
+                    m.tapw[(size_t) (c * K + k)] = conv->second.taps[(size_t) ((geo.first_channel + m.rho0 + c) * K + (K - 1 - k))];
+                optiq_buffer<uint8_t> initial;
+                quantize_rows(m.x, V, n, imat.empty() ? moments.data() : imat.data(), initial, qt);
+                m.cur = std::move(initial);
+            }
+            auto taps_of = [&](memb & m, bool vanilla) { return optiq_taps{ K, m.tapw.data(), seq, vanilla ? m.rv.data() : m.rq.data() }; };
+            std::unique_ptr<optiq_group, decltype(&optiq_group_free)> group(optiq_group_create(device, V, T), optiq_group_free);
+            if (!group) { fprintf(stderr, "no memory for the output group (%lld x %lld)\n", (long long) V, (long long) T); failed = true; break; }
+            const auto reference_start = clock::now();
+            // pass 1: the group as minus the vanilla output (the vanilla members on the vanilla inputs); without a reference, as the signal of the members
+            bool bad = false;
+            for (int64_t j = 0; j < Rr && !bad; ++j) {
+                memb & m = M[(size_t) j];
+                const optiq_taps tp = taps_of(m, ref_ok);
+                if (Ad) {
+                    bad = optiq_group_subtract_reference_taps(group.get(), A, A16, Ad, T, n, m.x, V, m.cr.data(), &tp) != 0;
+                } else {
+                    bad = optiq_group_add_source_taps(group.get(), ref_ok ? nullptr : A, nullptr, ref_ok ? R16 : A16, T, n, m.x, V,
+                                                     ref_ok ? m.cr.data() : m.cq.data(), ref_ok ? -1.0f : 1.0f, &tp, nullptr, nullptr, 0) != 0;
+                }
+                if (!bad) visit_done(0);
+            }
+            if (bad) { failed = true; break; }
+            std::vector<double> s2, mx;
+            s2.resize(size_t(V)); mx.resize(size_t(V));
+            if (optiq_group_row_stats(group.get(), s2.data(), mx.data())) { failed = true; break; }
+            for (int64_t r = 0; r < V; ++r) tsig[(size_t) r] = (float) std::sqrt(s2[(size_t) r] / (double) T);
+            if (ref_ok) {
+                if (seq > 0 && optiq_group_clear_first(group.get(), (int) seq)) { failed = true; break; }
+            } else {
+                group.reset(optiq_group_create(device, V, T));
+                if (!group) { failed = true; break; }
+            }
+            const auto starts_start = clock::now();
+            elapsed[1] += std::chrono::duration<double>(starts_start - reference_start).count();
+            // pass 2: the quantized members of the start (their whole output with a reference, only their error without), on their own inputs
+            for (int64_t j = 0; j < Rr && !bad; ++j) {
+                memb & m = M[(size_t) j];
+                optiq_buffer<float> xq;
+                dequant(m.cur.data(), V, n, xq, qt);
+                std::vector<float> err((size_t) V * n);
+                for (size_t i = 0; i < err.size(); ++i) err[i] = ref_ok ? static_cast<const optiq_buffer<float> &>(xq)[i] : static_cast<const optiq_buffer<float> &>(xq)[i] - m.x[i];
+                const optiq_taps tp = taps_of(m, false);
+                const bool bos = ref_ok && !first.empty();
+                bad = optiq_group_add_source_taps(group.get(), A, nullptr, A16, T, n, err.data(), V, m.cq.data(), 1.0f, &tp,
+                                                  bos ? m.x : nullptr, bos ? first.data() : nullptr, bos ? int64_t(first.size()) : 0) != 0;
+                if (!bad) visit_done(1);
+            }
+            if (bad) { failed = true; break; }
+            const auto search_start = clock::now();
+            elapsed[0] += std::chrono::duration<double>((reference_start - build_start) + (search_start - starts_start)).count();
+            // two sweeps: every update against the rest of the group, the last update first
+            for (int sweep = 0; sweep < 2 && !failed; ++sweep) {
+                for (int64_t j = Rr - 1; j >= 0 && !failed; --j) {
+                    memb & m = M[(size_t) j];
+                    const optiq_taps tp = taps_of(m, false);
+                    const uint8_t * plain = pw->plain_rows().data() + (size_t) m.rho0 * rb;
+                    const void * starts[2] = { m.cur.data(), plain };
+                    optiq_slice sl{};
+                    sl.group = group.get(); sl.tok = ident.data(); sl.x = m.x; sl.nrow = V; sl.n = n; sl.A = A; sl.A16 = A16; sl.T = T;
+                    sl.c = m.cq.data(); sl.t = tsig.data(); sl.starts = starts; sl.n_starts = is_iquant(qt) ? 1 : 2;
+                    sl.device = device; sl.type = oq_type_of(qt); sl.taps = &tp;
+                    result res;
+                    res.blocks.resize(rb * (size_t) V);
+                    if (optiq_engine_run(&sl, res.blocks.data(), &res.rep)) {
+                        fprintf(stderr, "engine failed on the update %lld of the head %lld of %s\n", (long long) j, (long long) h, name.c_str());
+                        failed = true; break;
+                    }
+                    memcpy(m.cur.data(), res.blocks.data(), res.blocks.size());
+                    visit_done(2 + sweep);
+                }
+                if (failed) break;
+                if (optiq_group_row_stats(group.get(), s2.data(), mx.data())) { failed = true; break; }
+                std::lock_guard<std::mutex> lk(mu);
+                for (int64_t r = 0; r < V; ++r) {
+                    agg[(size_t) sweep].k2 += s2[(size_t) r] / (double) T / (double) (H * V);
+                    agg[(size_t) sweep].brk += mx[(size_t) r] > tsig[(size_t) r];
+                    const double peak = mx[r] / std::max<double>(tsig[r], 1e-30);
+                    peaks[sweep][h * V + r] = float(peak);
+                    agg[(size_t) sweep].dmax = std::max(agg[(size_t) sweep].dmax, peak);
+                }
+            }
+            if (failed) break;
+            elapsed[2] += std::chrono::duration<double>(clock::now() - search_start).count();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                for (int64_t j = 0; j < Rr; ++j) memcpy(all_q.data() + (size_t) M[(size_t) j].rho0 * rb, M[(size_t) j].cur.data(), (size_t) V * rb);
+            }
+            ++heads_done;
+        }
+        optiq_engine_release();
+        std::lock_guard<std::mutex> lk(mu);
+        for (size_t phase = 0; phase < elapsed.size(); ++phase) worker_seconds[phase] += elapsed[phase];
+    };
+    std::vector<std::thread> th;
+    stage_thread_join join_guard{th};
+    // The descent of a row is one block and sequential in its moves, and a head is only V rows: one head at a time leaves most of a device idle (power ~100 W of
+    // 180). Several heads run at once on a device, each in its own thread with its own group; each call takes its share of the device memory
+    const int per_device = std::max(1, std::min<int>(8, getenv("OPTIQ_GDP_WORKERS") ? atoi(getenv("OPTIQ_GDP_WORKERS")) : 4));
+    optiq_engine_set_device_workers(per_device);
+    for (int device : devs) for (int k = 0; k < per_device; ++k) th.emplace_back([&, device] {
+        try { head_worker(device); }
+        catch (const std::exception & e) { fprintf(stderr, "gdp worker: %s\n", e.what()); failed = true; }
+        catch (...) { fprintf(stderr, "gdp worker failed\n"); failed = true; }
+    });
+    for (auto & t : th) t.join();
+    optiq_engine_set_device_workers(1);
+    if (failed) return 1;
+    heads_progress.finish();
+    optiq_log::write(stderr, scope, optiq_log::tone::complete, "worker time | prepare and starts %.2fs | %s %.2fs | search %.2fs",
+        worker_seconds[0], ref_ok ? "reference" : "signal", worker_seconds[1], worker_seconds[2]);
+    for (int sweep = 0; sweep < 2; ++sweep) {
+        const auto & st = agg[sweep];
+        const auto counts = quality_counts(H * V, st.brk);
+        const auto metrics = quality_metrics(st.k2, st.dmax, median_peak(peaks[sweep]));
+        const std::string label = "search " + std::to_string(sweep + 1) + "/2";
+        optiq_log::write(stdout, scope, optiq_log::tone::complete, "%-36s | %s\n%s", label.c_str(), counts.c_str(), metrics.c_str());
+    }
+    optiq_log::write(stdout, scope, optiq_log::tone::complete, "done | %.1fs", std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count());
+    emit(out, name, std::move(all_q));
     return 0;
 }
 
@@ -2294,7 +2675,7 @@ void optiq_prefetch_clear() {
 }
 
 static int run_stage_impl(int layer, int stage, int device, optiq_dumps & dumps, std::map<std::string, optiq_buffer<uint8_t>> * qout,
-                    const std::string & out_dir, int qtype, const optiq_dumps * ref, std::map<std::string, std::vector<uint8_t>> * legacy) {
+                    const std::string & out_dir, int qtype, const optiq_dumps * ref) {
     g_qtype = qtype;
     g_device = device;
     ggml_quantize_init((ggml_type) g_qtype);
@@ -2304,7 +2685,6 @@ static int run_stage_impl(int layer, int stage, int device, optiq_dumps & dumps,
     const std::vector<int> devs = devices_for(device);
     sink out;
     out.mem = qout;
-    out.legacy = legacy;
     out.dir = out_dir;
     // Declared first so workspace cleanup runs after borrowed context is cleared.
     struct workspace_guard {
@@ -2325,20 +2705,14 @@ static int run_stage_impl(int layer, int stage, int device, optiq_dumps & dumps,
         }
     } context(ref, dumps.exit_drift ? &dumps : nullptr);
     if (dumps.exit_drift) require_finite_exit_drift(*dumps.exit_drift);
+    if (st.gdp && dumps.mem.count("gdp_gamma")) return run_gdp_value_stage(L, st, devs, dumps, out);      // (an attention layer has no gamma: its values are a plain stage)
     return st.group ? run_group_stage(L, st, devs, dumps, out) : run_plain_stage(st.weights, L, devs, dumps, out);
 }
 
 int optiq_run_stage_buffered(int layer, int stage, int device, optiq_dumps & dumps,
                     std::map<std::string, optiq_buffer<uint8_t>> * qout,
                     const std::string & out_dir, int qtype, const optiq_dumps * ref) {
-    return run_stage_impl(layer, stage, device, dumps, qout, out_dir, qtype, ref, nullptr);
-}
-
-// Compatibility entry point for standalone callers of the original vector API.
-int optiq_run_stage(int layer, int stage, int device, optiq_dumps & dumps,
-                    std::map<std::string, std::vector<uint8_t>> * qout,
-                    const std::string & out_dir, int qtype, const optiq_dumps * ref) {
-    return run_stage_impl(layer, stage, device, dumps, nullptr, out_dir, qtype, ref, qout);
+    return run_stage_impl(layer, stage, device, dumps, qout, out_dir, qtype, ref);
 }
 
 #ifndef OPTIQ_STAGE_NO_MAIN
@@ -2348,7 +2722,12 @@ static int main_impl(int argc, char ** argv) {
     std::string dump, out, baseline, imat_path, qtype = "q4_K";
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--model") g_models.push_back(argv[++i]);
+        if (a == "--progress" || a == "--ol-progress") {
+            if (++i >= argc || !optiq_log::set_level(argv[i])) {
+                fprintf(stderr, "%s requires silent, full, or verbose\n", a.c_str());
+                return 1;
+            }
+        } else if (a == "--model") g_models.push_back(argv[++i]);
         else if (a == "--layer") layer = atoi(argv[++i]);
         else if (a == "--dump") dump = argv[++i];
         else if (a == "--out") out = argv[++i];

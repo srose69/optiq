@@ -335,12 +335,12 @@ static void slice_test(std::mt19937 & rng, int n, int T, ggml_type qt, int oq, b
         optiq_engine_release(); optiq_engine_trim();
     }
     unsetenv("OPTIQ_VRAM_MB");
-    check(report[0].end_broken == report[1].end_broken, "streaming changed broken-row count");
-    check(near(report[0].k2, report[1].k2, 0.01), "streaming changed reconstruction quality");
-    check(near(report[0].dmax, report[1].dmax, 0.02), "streaming changed tail quality");
     size_t differing = 0; for (size_t i = 0; i < q[0].size(); ++i) differing += q[0][i] != q[1][i];
     printf("slice n=%d T=%d type=%s broken=%d shrink=%d: k2 %.9g / %.9g, max %.6g / %.6g, byte differences %zu\n",
            n, T, ggml_type_name(qt), broken, shrink, report[0].k2, report[1].k2, report[0].dmax, report[1].dmax, differing);
+    check(report[0].end_broken == report[1].end_broken, "streaming changed broken-row count");
+    check(near(report[0].k2, report[1].k2, 0.01), "streaming changed reconstruction quality");
+    check(near(report[0].dmax, report[1].dmax, 0.02), "streaming changed tail quality");
 }
 
 static void group_test(std::mt19937 & rng) {
@@ -356,9 +356,12 @@ static void group_test(std::mt19937 & rng) {
     auto plain = quantize(x, R, n, GGML_TYPE_Q4_K);
     auto e = error(plain, x, GGML_TYPE_Q4_K);
     const void * starts[] = {plain.data()};
-    optiq_report reports[2]{};
-    for (int mode = 0; mode < 2; ++mode) {
-        setenv("OPTIQ_STREAM", mode ? "1" : "0", 1);
+    optiq_report reports[3]{};
+    // modes 0 and 1: the exact output on every step, resident and streamed; mode 2: the folded local search of a group member (no OPTIQ_STREAM), whose
+    // result is only kept when the exact output of the whole group says it is better
+    for (int mode = 0; mode < 3; ++mode) {
+        if (mode == 2) { unsetenv("OPTIQ_STREAM"); setenv("OPTIQ_FOLDED_MIN", "1", 1); setenv("OPTIQ_FOLDED_GROUP", "1", 1); }
+        else { setenv("OPTIQ_STREAM", mode ? "1" : "0", 1); unsetenv("OPTIQ_FOLDED_MIN"); unsetenv("OPTIQ_FOLDED_GROUP"); }
         std::unique_ptr<optiq_group, decltype(&optiq_group_free)> g(optiq_group_create(0, R, TA), optiq_group_free);
         check(bool(g), "group allocation failed");
         check(optiq_group_add(g.get(), restA.data(), TA, n, restE.data(), R, nullptr, nullptr, 1) == 0, "group rest init failed");
@@ -387,7 +390,9 @@ static void group_test(std::mt19937 & rng) {
     }
     check(reports[0].end_broken == reports[1].end_broken, "streaming changed group broken rows");
     check(near(reports[0].k2, reports[1].k2, 0.01), "streaming changed group quality");
-    printf("group: noncontiguous routing, missing tokens, fixed rest and group restoration OK; k2 %.9g / %.9g\n", reports[0].k2, reports[1].k2);
+    unsetenv("OPTIQ_FOLDED_MIN"); unsetenv("OPTIQ_FOLDED_GROUP");
+    check(reports[2].k2 <= reports[0].k2 * 1.25, "the folded search of a group member is much worse than the exact one");
+    printf("group: noncontiguous routing, missing tokens, fixed rest and group restoration OK; k2 %.9g / %.9g, folded %.9g\n", reports[0].k2, reports[1].k2, reports[2].k2);
 }
 
 // The rows of a group do not depend on each other: all rows in one call against two row shards run by two threads at the same
@@ -486,13 +491,19 @@ static void search_test(std::mt19937 & rng, int n, int T, int R, ggml_type qt, i
            (long long) report[1].start_broken, (long long) report[1].end_broken, report[0].k2, report[1].k2, differing, q[0].size(), seconds[0] / std::max(seconds[1], 1e-9));
 }
 
-// Validate every IQ representation on the production search path against a
+// Validate every representation on the production search path against a
 // direct CPU reconstruction. Mixed zero/broken rows exercise sparse row maps;
 // the group case also checks that replacing a member leaves the right output.
-static void iq_search_test() {
-    const ggml_type qt[] = {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS};
-    const int oq[] = {OQ_IQ2_XXS, OQ_IQ2_XS, OQ_IQ2_S, OQ_IQ3_XXS, OQ_IQ3_S, OQ_IQ4_NL, OQ_IQ4_XS};
-    for (int f = 0; f < 7; ++f) for (bool group : {false, true}) for (int mode : {0, 1}) {
+static void format_search_test() {
+    const std::pair<ggml_type, int> formats[] = {
+        {GGML_TYPE_IQ2_XXS, OQ_IQ2_XXS}, {GGML_TYPE_IQ2_XS, OQ_IQ2_XS}, {GGML_TYPE_IQ2_S, OQ_IQ2_S},
+        {GGML_TYPE_IQ3_XXS, OQ_IQ3_XXS}, {GGML_TYPE_IQ3_S, OQ_IQ3_S}, {GGML_TYPE_IQ4_NL, OQ_IQ4_NL},
+        {GGML_TYPE_IQ4_XS, OQ_IQ4_XS}, {GGML_TYPE_MXFP4, OQ_MXFP4},
+        {GGML_TYPE_Q2_K, OQ_Q2_K}, {GGML_TYPE_Q3_K, OQ_Q3_K}, {GGML_TYPE_Q4_K, OQ_Q4_K},
+        {GGML_TYPE_Q5_K, OQ_Q5_K}, {GGML_TYPE_Q6_K, OQ_Q6_K}, {GGML_TYPE_Q4_0, OQ_Q4_0},
+        {GGML_TYPE_Q4_1, OQ_Q4_1}, {GGML_TYPE_Q5_0, OQ_Q5_0}, {GGML_TYPE_Q5_1, OQ_Q5_1}, {GGML_TYPE_Q8_0, OQ_Q8_0},
+    };
+    for (auto [qt, oq] : formats) for (bool group : {false, true}) for (int mode : {0, 1}) {
         std::mt19937 rng(17381);
         const int n = 256, R = 9, T = 193, TA = group ? 311 : T;
         std::normal_distribution<float> normal(0, 0.1f);
@@ -504,15 +515,15 @@ static void iq_search_test() {
         }
         auto start_x = x;
         std::fill(start_x.begin() + 4 * n, start_x.begin() + 5 * n, 0.f);
-        const auto start = quantize(start_x, R, n, qt[f], imatrix.data());
-        const auto initial = error(start, x, qt[f]);
+        const auto start = quantize(start_x, R, n, qt, imatrix.data());
+        const auto initial = error(start, x, qt);
         const void * starts[] = {start.data()};
         std::vector<int32_t> tok(T);
         for (int t = 0; t < T; ++t) { c[t] = 0.25f + float(t % 13) / 13; tok[t] = group ? (t * 7) % TA : t; }
         setenv("OPTIQ_STREAM", mode ? "1" : "0", 1);
         setenv("OPTIQ_MAXMOVES", "8", 1); setenv("OPTIQ_SHRINK", "never", 1);
         // One representative case exercises exact shortlist evaluation too.
-        const bool exact = f == 4 && group && mode;
+        const bool exact = qt == GGML_TYPE_IQ3_S && group && mode;
         if (exact) setenv("OPTIQ_J_EXACT", "1", 1); else unsetenv("OPTIQ_J_EXACT");
         std::unique_ptr<optiq_group, decltype(&optiq_group_free)> g(
             group ? optiq_group_create(0, R, TA) : nullptr, optiq_group_free);
@@ -523,11 +534,11 @@ static void iq_search_test() {
         optiq_slice sl{};
         sl.group = g.get(); sl.tok = group ? tok.data() : nullptr;
         sl.A = A.data(); sl.x = x.data(); sl.c = c.data(); sl.T = T; sl.n = n; sl.nrow = R;
-        sl.t = target.data(); sl.starts = starts; sl.n_starts = 1; sl.type = oq[f];
+        sl.t = target.data(); sl.starts = starts; sl.n_starts = 1; sl.type = oq;
         std::vector<uint8_t> q(start.size()); optiq_report rep{};
         check(optiq_engine_run(&sl, q.data(), &rep) == 0, "IQ search failed");
         check(rep.start_broken > 0 && rep.start_broken < R && rep.j_model_rows > 0, "IQ fixture did not exercise sparse J search");
-        const auto e = error(q, x, qt[f]);
+        const auto e = error(q, x, qt);
         double k2 = 0, dmax = 0; int64_t broken = 0;
         std::vector<double> sums(R), maxima(R);
         if (group) check(optiq_group_row_stats(g.get(), sums.data(), maxima.data()) == 0, "IQ group stats failed");
@@ -543,7 +554,7 @@ static void iq_search_test() {
         }
         check(near(rep.k2, k2) && near(rep.dmax, dmax) && rep.end_broken == broken, "IQ report differs from CPU reconstruction");
         optiq_engine_release(); optiq_engine_trim();
-        printf("IQ search: %s group=%d streamed=%d exact=%d, CPU energy/tail/group output OK\n", ggml_type_name(qt[f]), group, mode, exact);
+        printf("search: %s group=%d streamed=%d exact=%d, CPU energy/tail/group output OK\n", ggml_type_name(qt), group, mode, exact);
     }
     unsetenv("OPTIQ_J_EXACT"); unsetenv("OPTIQ_MAXMOVES"); unsetenv("OPTIQ_STREAM");
 }
@@ -563,16 +574,28 @@ static void failure_cleanup_test() {
     const void * starts[] = {plain.data()};
     optiq_slice sl{}; sl.A = x.data(); sl.T = INT32_MAX; sl.n = 512; sl.nrow = 1;
     sl.x = x.data(); sl.starts = starts; sl.n_starts = 1; sl.type = OQ_Q4_K;
+    // What this process holds is read from its own memory pool: the free memory of the device moves by hundreds of MiB with the other processes of the
+    // machine (the display runs on the same GPU), so a comparison of it cannot show a leak of a few MiB. The free memory stays as a gross guard.
+    auto pool_bytes = [] {
+        int device = 0; cudaGetDevice(&device);
+        cudaMemPool_t pool; uint64_t reserved = 0;
+        if (cudaDeviceGetDefaultMemPool(&pool, device) == cudaSuccess) cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &reserved);
+        return (size_t) reserved;
+    };
     optiq_engine_trim(); cudaDeviceSynchronize();
     size_t before = 0, total = 0; cudaMemGetInfo(&before, &total);
+    const size_t pool_before = pool_bytes();
     for (int i = 0; i < 3; ++i) {
         optiq_report report{};
         check(optiq_engine_run(&sl, plain.data(), &report) != 0, "impossible resident allocation unexpectedly succeeded");
         cudaGetLastError(); optiq_engine_release(); optiq_engine_trim();
     }
+    cudaDeviceSynchronize();
     size_t after = 0; cudaMemGetInfo(&after, &total);
-    if (after + (size_t(2) << 20) < before) fprintf(stderr, "free bytes before %zu, after %zu (%.1f MiB lost)\n", before, after, double(before - after) / (1 << 20));
-    check(after + (size_t(2) << 20) >= before, "GPU memory leaked on failed allocation");
+    const size_t pool_after = pool_bytes();
+    if (pool_after > pool_before + (size_t(2) << 20)) fprintf(stderr, "pool bytes before %zu, after %zu (%.1f MiB held)\n", pool_before, pool_after, double(pool_after - pool_before) / (1 << 20));
+    check(pool_after <= pool_before + (size_t(2) << 20), "GPU memory leaked on failed allocation");
+    check(after + (size_t(1) << 30) >= before, "GPU memory of the device went down by a gigabyte on failed allocations");
     printf("failure cleanup: three partial-allocation failures, free bytes %zu -> %zu OK\n", before, after);
 }
 
@@ -584,7 +607,7 @@ int main() {
         std::mt19937 rng(1259);
         gemm_test(rng);
         pull_threshold_test();
-        iq_search_test();
+        format_search_test();
         ray_pull_test();
         ray_pull_test(128);
         ray_pull_test(2, true);

@@ -20,23 +20,34 @@
 #include <utility>
 #include "optiq-log.h"
 
-inline std::string optiq_duration(double seconds) {
-    if (!(seconds >= 0) || !std::isfinite(seconds)) return "learning";
-    const auto s = static_cast<unsigned long long>(std::ceil(seconds));
+inline std::string optiq_duration(double seconds, bool estimate = false) {
+    if (!(seconds >= 0) || !std::isfinite(seconds)) return "--:--:--";
+    const auto s = static_cast<unsigned long long>(estimate ? std::ceil(seconds) : seconds);
     char buf[64];
-    if (s >= 3600) std::snprintf(buf, sizeof(buf), "%lluh%02llum%02llus", s / 3600, s / 60 % 60, s % 60);
-    else std::snprintf(buf, sizeof(buf), "%llum%02llus", s / 60, s % 60);
+    std::snprintf(buf, sizeof(buf), "%02llu:%02llu:%02llu", s / 3600, s / 60 % 60, s % 60);
     return buf;
+}
+
+inline std::string optiq_bar(int64_t done, int64_t total, bool final = false) {
+    const double fraction = total > 0 ? std::clamp(double(done) / double(total), 0.0, 1.0) : 0.0;
+    constexpr int width = 20;
+    const int filled = int(fraction * width);
+    char percent[16];
+    std::snprintf(percent, sizeof(percent), "%5.1f%%", 100.0 * fraction);
+    return optiq_log::paint("[" + std::string(filled, '=') + std::string(width - filled, '.') + "]",
+                            final ? optiq_log::tone::complete : optiq_log::tone::progress) + " " +
+           optiq_log::paint(percent, optiq_log::tone::complete);
 }
 
 // A heartbeat must keep running while the caller waits on CPU work, DMA, or a
 // long kernel. Destruction always stops and joins the reporter, including errors.
 class optiq_progress {
     using clock = std::chrono::steady_clock;
-    std::string label, unit;
+    std::string scope, label, unit;
     int64_t total;
     double expected;
     bool enabled;
+    bool limit;
     std::function<std::string()> details;
     clock::time_point started = clock::now();
     std::atomic<int64_t> done{0};
@@ -48,38 +59,33 @@ class optiq_progress {
         const double elapsed = std::chrono::duration<double>(clock::now() - started).count();
         const auto n = done.load();
         std::string body;
-        char value[96];
         if (total > 0) {
-            const double fraction = std::max(0.0, std::min(1.0, double(n) / double(total)));
-            const int filled = int(fraction * 16);
-            const std::string bar = "[" + std::string(filled, '=') + std::string(16 - filled, '.') + "]";
-            std::snprintf(value, sizeof(value), "%5.1f%%", 100.0 * fraction);
-            body = optiq_log::paint(bar, final ? optiq_log::tone::complete : optiq_log::tone::progress) + " " +
-                   optiq_log::paint(value, optiq_log::tone::complete);
-            if (!unit.empty()) {
-                body += " | " + std::to_string(n) + "/" + std::to_string(total) + " " + unit;
-            }
-            if (details) body += " | " + details();
-            body += " | elapsed " + optiq_duration(elapsed);
+            body = optiq_bar(n, total, final);
             // Mixed MoE build/search work has no meaningful uniform cost per
             // visit. Empty units suppress its aggregate count and linear ETA.
+            const double eta = final ? 0 : !limit && !unit.empty() && n > 0 ? elapsed * double(std::max<int64_t>(0, total - n)) / double(n) : -1;
+            body += " | elapsed " + optiq_duration(elapsed) + " | ETA " + optiq_duration(eta, true);
+            if (!label.empty()) body += " | " + label;
             if (!unit.empty()) {
-                const double eta = n > 0 ? elapsed * double(std::max<int64_t>(0, total - n)) / double(n) : -1;
-                body += " | ETA " + (n > 0 || final ? optiq_duration(eta) : "pending");
+                char counts[48];
+                const int width = int(std::to_string(total).size());
+                std::snprintf(counts, sizeof(counts), "%*lld/%lld", width, (long long) n, (long long) total);
+                body += " | " + std::string(counts) + " " + unit;
             }
+            if (details) body += " | " + details();
         } else {
             body = final ? "done" : details ? details() : "step " + std::to_string(n);
             body += " | elapsed " + optiq_duration(elapsed);
-            if (!final && expected > elapsed) body += " | ETA " + optiq_duration(expected - elapsed);
+            if (!final && expected > elapsed) body += " | ETA " + optiq_duration(expected - elapsed, true);
         }
         if (final && total > 0) body += " | done";
-        optiq_log::write(stderr, label, final ? optiq_log::tone::complete : optiq_log::tone::label, "%s", body.c_str());
+        optiq_log::write(stderr, scope, final ? optiq_log::tone::complete : optiq_log::tone::label, "%s", body.c_str());
     }
 public:
-    explicit optiq_progress(std::string name, int64_t count = 0, bool active = true, std::string units = "items", double estimate = 0,
-                            std::function<std::string()> description = {})
-        : label(std::move(name)), unit(std::move(units)), total(count), expected(estimate),
-          enabled(active && !(std::getenv("OPTIQ_PROGRESS") && !std::strcmp(std::getenv("OPTIQ_PROGRESS"), "0"))), details(std::move(description)) {
+    optiq_progress(std::string area, std::string name, int64_t count, bool active = true, std::string units = "items", double estimate = 0,
+                            std::function<std::string()> description = {}, bool total_is_limit = false)
+        : scope(std::move(area)), label(std::move(name)), unit(std::move(units)), total(count), expected(estimate),
+          enabled(active && optiq_log::bars_enabled()), limit(total_is_limit), details(std::move(description)) {
         if (!enabled) return;
         print();
         reporter = std::thread([this] {
@@ -99,5 +105,5 @@ public:
         wake.notify_all();
         if (reporter.joinable()) reporter.join();
     }
-    void finish() { stop(); if (total > 0) done.store(total); if (enabled) print(true); }
+    void finish() { stop(); if (total > 0 && !limit) done.store(total); if (enabled) print(true); }
 };

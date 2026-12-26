@@ -28,13 +28,14 @@
 #include "nemotron/arch.cpp"
 #include "nemotron_h/arch.cpp"
 #include "nemotron_h_moe/arch.cpp"
+#include "nemochonk/arch.cpp"
 #include "qwen3moe/arch.cpp"
 #include "qwen3next/arch.cpp"
 #include "qwen35/arch.cpp"
 #include "qwen4exp/arch.cpp"
 
 const std::vector<const optiq_arch *> & optiq_arch_all() {
-    static const std::vector<const optiq_arch *> all = { &optiq_arch_deepseek41, &optiq_arch_deepseek4, &optiq_arch_glm5_next, &optiq_arch_glm4_moe, &optiq_arch_granite_moe, &optiq_arch_hy_v4_flash, &optiq_arch_laguna, &optiq_arch_mistral4, &optiq_arch_minimax_m3, &optiq_arch_minimax_m2, &optiq_arch_mistral_large4, &optiq_arch_muse_glimmer, &optiq_arch_phi3, &optiq_arch_phimoe, &optiq_arch_gemma4, &optiq_arch_rwkv7, &optiq_arch_arwkv7, &optiq_arch_inkling2, &optiq_arch_lfm, &optiq_arch_nemotron, &optiq_arch_nemotron_h, &optiq_arch_nemotron_h_moe, &optiq_arch_qwen35, &optiq_arch_qwen3next, &optiq_arch_qwen3moe, &optiq_arch_qwen4exp };
+    static const std::vector<const optiq_arch *> all = { &optiq_arch_deepseek41, &optiq_arch_deepseek4, &optiq_arch_glm5_next, &optiq_arch_glm4_moe, &optiq_arch_granite_moe, &optiq_arch_hy_v4_flash, &optiq_arch_laguna, &optiq_arch_mistral4, &optiq_arch_minimax_m3, &optiq_arch_minimax_m2, &optiq_arch_mistral_large4, &optiq_arch_muse_glimmer, &optiq_arch_phi3, &optiq_arch_phimoe, &optiq_arch_gemma4, &optiq_arch_rwkv7, &optiq_arch_arwkv7, &optiq_arch_inkling2, &optiq_arch_lfm, &optiq_arch_nemotron, &optiq_arch_nemotron_h, &optiq_arch_nemotron_h_moe, &optiq_arch_nemochonk, &optiq_arch_qwen35, &optiq_arch_qwen3next, &optiq_arch_qwen3moe, &optiq_arch_qwen4exp };
     return all;
 }
 

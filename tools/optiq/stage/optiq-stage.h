@@ -168,6 +168,9 @@ struct optiq_dumps {
     // [K][channels] and K; the distance of the stream is folded into the writer's units before the pull (optiq_conv)
     struct conv_geometry { std::vector<float> taps; int64_t K = 0, channels = 0; };
     std::map<std::string, conv_geometry> writer_conv;
+    // the values of a gated delta product (a stage with `gdp`): the heads, the updates per token, the width of a value, and the first channel of the values in
+    // the convolution of the state; the taps of that convolution are writer_conv["ssm_conv1d"]
+    struct gdp_geometry { int64_t heads = 0, updates = 0, width = 0, first_channel = 0; } gdp;
     std::map<std::string, optiq_pull_geometry> pull; // consumer geometry is per tensor, even when inputs alias
 };
 
@@ -185,8 +188,6 @@ extern int g_device;
 // ref (optional): the same dumps taken on the vanilla (bf16) model from the stream the vanilla model would have at this layer. A tensor is then
 // fitted with local J on Aq, a vanilla RMS bound and a clipped reference pull in kappa2.
 // MoE groups compare the summed output using reference routing. Calls are stage-serial (shared recipe/reference state).
-int optiq_run_stage(int layer, int stage, int device, optiq_dumps & dumps, std::map<std::string, std::vector<uint8_t>> * qout,
-                    const std::string & out_dir, int qtype, const optiq_dumps * ref = nullptr);
 int optiq_run_stage_buffered(int layer, int stage, int device, optiq_dumps & dumps, std::map<std::string, optiq_buffer<uint8_t>> * qout,
                     const std::string & out_dir, int qtype, const optiq_dumps * ref = nullptr);
 
@@ -203,6 +204,9 @@ void optiq_set_imatrix(const void * imatrix);
 #include <set>
 void optiq_set_present(const std::set<std::string> * have);
 const optiq_arch * optiq_arch_of_file(const std::string & path);
+
+// the soft clamp of the relu^2 of the model (hparams.relu_clamp, 0: none): the derivative of the activation that the factor of the rows is made of
+void optiq_set_relu_clamp(float limit);
 
 // the recipe of the run: the ggml type of the tensors it names, the tensors left to the vanilla quantizer, and the type of the rest
 void optiq_set_recipe(const std::map<std::string, int> & types, const std::set<std::string> & skip, int default_type);

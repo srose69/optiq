@@ -6,7 +6,11 @@
 if (GGML_CUDA)
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
-    add_library(optiq-engine STATIC optiq-engine.cu optiq-iqtables.cpp)
+    # the engine is one library of several translation units (engine/common.cuh says which file holds what)
+    add_library(optiq-engine STATIC
+        engine/run.cu engine/group.cu engine/memory.cu
+        engine/descent.cu engine/grid.cu engine/tail.cu engine/objective.cu engine/pull.cu engine/taps.cu engine/factor.cu engine/curvature.cu engine/util.cu
+        optiq-iqtables.cpp)
     set_target_properties(optiq-engine PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}" POSITION_INDEPENDENT_CODE ON)
     target_include_directories(optiq-engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
     target_include_directories(optiq-engine PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)      # ggml-common.h: the grids of the I-quants
@@ -23,6 +27,14 @@ if (GGML_CUDA)
     add_executable(optiq-engine-test EXCLUDE_FROM_ALL ../tests/engine-streaming-test.cpp)
     target_link_libraries(optiq-engine-test PRIVATE optiq-engine ggml ggml-base CUDA::cudart)
     target_compile_features(optiq-engine-test PRIVATE cxx_std_17)
+
+    add_executable(optiq-engine-tap-test EXCLUDE_FROM_ALL ../tests/engine-tap-test.cpp)
+    target_link_libraries(optiq-engine-tap-test PRIVATE optiq-engine ggml ggml-base CUDA::cudart)
+    target_compile_features(optiq-engine-tap-test PRIVATE cxx_std_17)
+
+    add_executable(optiq-engine-factor-test EXCLUDE_FROM_ALL ../tests/engine-factor-test.cpp)
+    target_link_libraries(optiq-engine-factor-test PRIVATE optiq-engine ggml ggml-base CUDA::cudart)
+    target_compile_features(optiq-engine-factor-test PRIVATE cxx_std_17)
 
     add_executable(optiq-capture-test EXCLUDE_FROM_ALL ../tests/capture-test.cpp)
     target_link_libraries(optiq-capture-test PRIVATE CUDA::cudart Threads::Threads)
@@ -67,6 +79,14 @@ target_include_directories(optiq-hc-graph-test PRIVATE ${CMAKE_SOURCE_DIR}/src $
 target_compile_features(optiq-hc-graph-test PRIVATE cxx_std_17)
 target_link_libraries(optiq-hc-graph-test PRIVATE ggml ggml-base ggml-cpu)
 
+add_executable(optiq-gdp-gamma-test EXCLUDE_FROM_ALL ../tests/gdp-gamma-test.cpp)
+target_include_directories(optiq-gdp-gamma-test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/ggml/include)
+target_compile_features(optiq-gdp-gamma-test PRIVATE cxx_std_17)
+target_link_libraries(optiq-gdp-gamma-test PRIVATE ggml ggml-base ggml-cpu)
+
+add_executable(optiq-tap-stack-test EXCLUDE_FROM_ALL ../tests/tap-stack-test.cpp)
+target_compile_features(optiq-tap-stack-test PRIVATE cxx_std_17)
+
 add_executable(optiq-capture-layout-test EXCLUDE_FROM_ALL ../tests/capture-layout-test.cpp)
 target_link_libraries(optiq-capture-layout-test PRIVATE ggml-base)
 target_compile_features(optiq-capture-layout-test PRIVATE cxx_std_17)
@@ -80,19 +100,21 @@ if (GGML_CUDA)
 endif()
 
 set(OPTIQ_TEST_TARGETS optiq-reference-test optiq-drift-test optiq-conv-fold-test optiq-capture-layout-test
-    optiq-storage-test optiq-copy-test optiq-fmt-test optiq-hc-graph-test)
+    optiq-storage-test optiq-copy-test optiq-fmt-test optiq-hc-graph-test optiq-gdp-gamma-test optiq-tap-stack-test)
 if (GGML_CUDA)
-    list(APPEND OPTIQ_TEST_TARGETS optiq-engine-test optiq-capture-test optiq-matrix-bank-test)
+    list(APPEND OPTIQ_TEST_TARGETS optiq-engine-test optiq-engine-tap-test optiq-engine-factor-test optiq-capture-test optiq-matrix-bank-test)
 endif()
 add_custom_target(optiq-tests DEPENDS ${OPTIQ_TEST_TARGETS})
 
 if (LLAMA_OPTIQ_TESTS)
-    foreach(name reference drift conv-fold capture-layout storage copy fmt hc-graph)
+    foreach(name reference drift conv-fold capture-layout storage copy fmt hc-graph gdp-gamma tap-stack)
         add_test(NAME optiq-${name} COMMAND optiq-${name}-test)
     endforeach()
     add_test(NAME optiq-storage-ram-only COMMAND optiq-storage-test ram-only)   # a looped sweep never spills to a scratch file
     if (GGML_CUDA)
         add_test(NAME optiq-engine COMMAND optiq-engine-test)
+        add_test(NAME optiq-engine-tap COMMAND optiq-engine-tap-test)
+        add_test(NAME optiq-engine-factor COMMAND optiq-engine-factor-test)
         add_test(NAME optiq-capture COMMAND optiq-capture-test)
         add_test(NAME optiq-matrix-bank COMMAND optiq-matrix-bank-test)
     endif()

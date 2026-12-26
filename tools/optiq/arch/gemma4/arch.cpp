@@ -38,4 +38,6 @@ static const optiq_arch optiq_arch_gemma4 = {
     // Both branches pass through post-norms before addition; residual-space
     // drift is not an additive offset of their raw writer outputs.
     false, {}, {}, {},
+    {}, false, false, {}, "",
+    { { "ffn_gate", "ffn_up", optiq_act::gelu }, { "ffn_gate_exps", "ffn_up_exps", optiq_act::gelu } },
 };

@@ -23,7 +23,7 @@
 // the sample set is sequences of tokens cut from random permutations of the vocabulary (control tokens excluded, BOS in
 // front; by default enough of them for every token to appear once, ol-seqs for a number of your own) and ol-chunks chunks of the text file; every position of every sequence is one sample of the state the
 // layer sees. ol-par sequences are decoded together (one batch of ol-par * c tokens, a sequence id each). For every
-// layer the stages of optiq_run_stage run in graph order; before a stage the layer is run over the whole sample set with
+// layer the stages of optiq_run_stage_buffered run in graph order; before a stage the layer is run over the whole sample set with
 // the earlier stages already swapped in, which captures the inputs of the stage, and the graph is stopped as soon as the
 // stage has them. <ol-out>/<tensor>.q keeps the quantized tensors
 // needs the QS_START / QS_STOP graph cut in the graph of the architecture (src/models/optiq-cut.h) and an entry for the
@@ -48,6 +48,7 @@
 #include "../recipe/recipe-yaml.h"
 
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <unordered_map>
 #include <chrono>
@@ -145,6 +146,7 @@ struct capture {
     const optiq_dumps * paired_stream = nullptr; // positional residual pairing, independent of expert routing
     std::set<std::string> only;    // the weights of the stage (full tensor names)
     bool want_moe = false;
+    bool gdp = false;              // the stage is the values of a gated delta product: the weights of its updates and the activation derivative of the channels are dumped
     bool want_out = false;
     bool mid = false;              // the stream between the attention block and the feed-forward block is dumped as "stream_mid" (the arch's mid_nodes)
     bool entry = false;            // the additive base of the attention output is dumped as "stream_entry" (optiq_entry nodes of the graph)
@@ -208,7 +210,9 @@ static const optiq_arch * A = nullptr;          // the architecture of the loade
 
 // true when the stage has everything it needs from this batch: the graph can stop
 static bool stage_done() {
-    if (C.want_out || C.export_out || C.measure_exit || !C.pending.empty() || C.want.empty()) {
+    // a carry has what it needs once the output of its layer is taken (a stage riding on it may still want the rest of the graph)
+    if (C.want_out) return C.out_seen;
+    if (C.export_out || C.measure_exit || !C.pending.empty() || C.want.empty()) {
         return false;
     }
     for (const auto & k : C.want) {
@@ -248,6 +252,24 @@ static optiq_buffer<uint8_t> raw(const ggml_tensor * t) {
     return b;
 }
 
+// the CUDA device a tensor of the graph is on, or -1 (host memory, another backend; OPTIQ_D2D=0: always -1)
+static int tensor_device(const ggml_tensor * t) {
+    static const bool d2d = !(getenv("OPTIQ_D2D") && !strcmp(getenv("OPTIQ_D2D"), "0"));
+    if (!d2d || !t->buffer || ggml_backend_buffer_is_host(t->buffer) || !t->data) return -1;
+    cudaPointerAttributes attr{};
+    if (cudaPointerGetAttributes(&attr, t->data) != cudaSuccess) { cudaGetLastError(); return -1; }
+    return attr.type == cudaMemoryTypeDevice ? attr.device : -1;
+}
+
+// A snapshot of a whole tensor of the graph: on a GPU it is copied on the device and the graph goes on while it reaches the
+// host; in host memory it is read as it is
+template<class Write> static void snapshot_tensor(const ggml_tensor * t, Write && write) {
+    const size_t bytes = ggml_nbytes(t);
+    const int device = tensor_device(t);
+    if (device >= 0) C.writer->snapshot_device(t->data, device, bytes, std::forward<Write>(write));
+    else C.writer->snapshot(bytes, [&](void * dst) { ggml_backend_tensor_get(t, dst, 0, bytes); }, std::forward<Write>(write));
+}
+
 // Append canonical token/group rows. A paired half capture retains BF16(Aq-Av) only;
 // an unpaired reference (including MoE inputs) retains BF16 Av for its own routing.
 static void dump_node(const std::string & key, const ggml_tensor * a, bool half = false, int64_t g2 = 1, int64_t g3 = 1, int64_t token_stride = 0,
@@ -284,8 +306,9 @@ static void dump_node(const std::string & key, const ggml_tensor * a, bool half 
         const bool first = base || n_seen == 1;
         d->captured = offset + elements;
         d->sequence_length = int(per_seq / d->C);
-        C.writer->snapshot(ggml_nbytes(a), [&](void * dst) { ggml_backend_tensor_get(a, dst, 0, ggml_nbytes(a)); },
-            [d, layout, offset, elements, first](const void * src) {
+        // the rows of a visit (first: they start the sum of the batch) into the dump
+        auto rows_into = [d, layout, offset, elements](bool first) {
+            return [d, layout, offset, elements, first](const void * src) {
                 if (first) {
                     if (d->X.size() != offset) throw std::runtime_error("noncontiguous dense loop fold");
                     d->X.resize_uninitialized(offset + elements);
@@ -301,7 +324,21 @@ static void dump_node(const std::string & key, const ggml_tensor * a, bool half 
                 par_range(elements, [&](size_t b, size_t e) {
                     for (size_t i = b; i < e; ++i) { if (first) dst[i] = v[i]; else dst[i] += v[i]; }
                 });
+            };
+        };
+        // the inputs of a folded writer on a GPU, as one block: summed over the visits on the device, and the sum of the batch goes
+        // to the host once (not once per visit)
+        const int device = !base && layout.direct && C.visits > 1 && a->type == GGML_TYPE_F32 ? tensor_device(a) : -1;
+        if (device >= 0) {
+            const std::string sum = key + "#" + std::to_string(reinterpret_cast<uintptr_t>(d.get()));
+            C.writer->add(sum, a->data, device, ggml_nbytes(a), n_seen == 1, [&](void * acc, const void * src, cudaStream_t st) {
+                if (optiq_device_accumulate(static_cast<float *>(acc), static_cast<const float *>(src), (int64_t) elements, st))
+                    throw std::runtime_error("device sum of the visits of " + key);
             });
+            if (n_seen == C.visits) C.writer->snapshot_sum(sum, rows_into(true));
+            return;
+        }
+        snapshot_tensor(a, rows_into(first));
         return;
     }
     if (g2 * g3 > 1) {
@@ -330,7 +367,7 @@ static void dump_node(const std::string & key, const ggml_tensor * a, bool half 
         if (it != pairs->mem.end()) paired = it->second;
     }
     if (!old && half) d->delta_only = paired != nullptr;
-    C.writer->snapshot(ggml_nbytes(a), [&](void * dst) { ggml_backend_tensor_get(a, dst, 0, ggml_nbytes(a)); },
+    snapshot_tensor(a,
         [d, paired, layout, old, elements, reserve](const void * src) {
             if (d->half) {
                 optiq_owned_array<float> packed;
@@ -480,7 +517,7 @@ static bool cb_eval_impl(ggml_tensor * t, bool ask) {
             }
             auto * out = C.out;
             const size_t first = C.out_first, count = C.out_count, per_seq = elements / count;
-            C.writer->snapshot(ggml_nbytes(t), [&](void * dst) { ggml_backend_tensor_get(t, dst, 0, ggml_nbytes(t)); },
+            snapshot_tensor(t,
                 [out, first, count, per_seq](const void * src) {
                     std::vector<optiq_copy_region> regions;
                     for (size_t k = 0; k < count; ++k) {
@@ -536,7 +573,7 @@ static bool cb_eval_impl(ggml_tensor * t, bool ask) {
         const size_t per_seq = size_t(ggml_nelements(t)) / count;
         auto * delta = C.export_reference ? &C.export_deltas.at(t->name) : nullptr;
         const size_t total = C.export_size;
-        C.writer->snapshot(ggml_nbytes(t), [&](void * dst) { ggml_backend_tensor_get(t, dst, 0, ggml_nbytes(t)); },
+        snapshot_tensor(t,
             [out, delta, first, count, per_seq, total](const void * src) {
                 const float * v = static_cast<const float *>(src);
                 if (delta) {
@@ -583,6 +620,16 @@ static bool cb_eval_impl(ggml_tensor * t, bool ask) {
         return !stage_done();
     }
 
+    // the values of a gated delta product (optiq-gdp.h): the weight of the value of every update on the output, and the derivative of the activation after the
+    // convolution of the value channels, one row per token each, in float (the group search reads them as coefficients)
+    if (C.gdp) {
+        for (const char * key : { "gdp_gamma", "gdp_silu_v" }) {
+            if (!node_of_layer(t->name, key)) continue;
+            if (ask) return true;
+            if (t->type == GGML_TYPE_F32 && ggml_is_contiguous(t)) dump_node(key, t);
+            return !stage_done();
+        }
+    }
     if (C.mid) {
         for (const auto & mn : A->mid_nodes) {
             if (!node_of_layer(t->name, mn)) continue;
@@ -1114,7 +1161,12 @@ static int main_impl(int argc, char ** argv) {
     std::vector<char *> args;
     for (int i = 0; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--ol-from" && i + 1 < argc) from = atoi(argv[++i]);
+        if (a == "--ol-progress" || a == "--progress") {
+            if (++i >= argc || !optiq_log::set_level(argv[i])) {
+                fprintf(stderr, "%s requires silent, full, or verbose\n", a.c_str());
+                return 1;
+            }
+        } else if (a == "--ol-from" && i + 1 < argc) from = atoi(argv[++i]);
         else if (a == "--ol-to" && i + 1 < argc) to = atoi(argv[++i]);
         else if (a == "--ol-seqs" && i + 1 < argc) n_seqs = atoi(argv[++i]);
         else if (a == "--ol-chunks" && i + 1 < argc) n_chunks = atoi(argv[++i]);
@@ -1247,6 +1299,7 @@ static int main_impl(int argc, char ** argv) {
 
     setenv("QS_START", "0", 1);
     setenv("QS_STOP", "-1", 1);
+    setenv("OPTIQ_NO_PREFETCH", "1", 0);                   // the weights are faulted in as the layers are built (OPTIQ_NO_PREFETCH=0 populates the whole file)
     llama_backend_init();
     LOG_INF("%s\n", optiq_mem::describe().c_str());
     auto init = common_init_from_params(params, true);
@@ -1321,6 +1374,7 @@ static int main_impl(int argc, char ** argv) {
             return 1;
         }
         optiq_set_arch(A);
+        optiq_set_relu_clamp(model->hparams.relu_clamp);         // (the derivative of the relu^2 of the feed-forward blocks has it)
         g_block_size = A->blocks ? (int) model->hparams.attn_res_block_size : 0;
         if (quantize && !imatrix_file.empty()) {
             // the importance matrix of the calibration text, from llama-imatrix on the same text and chunks: the start of the
@@ -1588,12 +1642,14 @@ static int main_impl(int argc, char ** argv) {
             outs->assign(chunks.size(), {});
         }
         C.want_out = outs != nullptr;
-        const std::string phase = "L" + std::to_string(C.layer) + "/S" + std::to_string(C.stage) + (outs ? " carry" : " capture");
-        optiq_progress progress(phase, int64_t((c_end - c_begin + par - 1) / par), true, "batches");
+        const std::string phase = std::string(outs ? "carry" : "capture") +
+                                  (C.half || delta ? " / vanilla" : "");
+        optiq_progress progress(optiq_log::scope(C.layer, C.stage), phase, int64_t((c_end - c_begin + par - 1) / par), true, "batches");
         optiq_capture_queue writer;
         C.writer = &writer; C.out = outs;
         if (side) {
-            if (outs || C.export_out || C.measure_exit) throw std::logic_error("a side capture rides only on a stage capture");
+            // (on a stage capture or on a carry: the carried output stays the primary capture's)
+            if (C.export_out || C.measure_exit) throw std::logic_error("a side capture does not ride on the exit of a core");
             side->writer = &writer;
         }
         struct capture_reset {
@@ -1674,7 +1730,7 @@ static int main_impl(int argc, char ** argv) {
             const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
             if (!C.error.empty()) throw std::runtime_error(C.error);
             if (side && !side->error.empty()) throw std::runtime_error("side capture: " + side->error);
-            if (rc != 0 && !(rc == 2 && !C.want_out && captures_done())) {
+            if (rc != 0 && !(rc == 2 && captures_done())) {
                 throw std::runtime_error("capture decode failed: " + std::to_string(rc));
             }
             check_batch();
@@ -1907,6 +1963,102 @@ static int main_impl(int argc, char ** argv) {
         if (C.mid && !A->entry_node.empty()) C.want.insert("stream_mid");
         if (C.entry_required) C.want.insert("stream_entry");
     };
+    // The capture of stage k of layer l (its quantized run) into `dumps`: the weights it dumps, the nodes it waits for, the
+    // residual observers of the writers. The stage itself and the capture of its first stage that rides on the carry of the
+    // layer before (below) are configured here alike
+    struct stage_capture { bool closes_attn = false, closes_ffn = false, local_fold = false; };
+    auto configure_capture = [&](int l, size_t k, int kind, optiq_dumps & dumps) {
+        const optiq_stage & sd = A->stages[k];
+        const auto present = stage_weights(l, k);
+        stage_capture sc;
+        C.layer = l;
+        C.prefix = "blk." + std::to_string(l) + ".";
+        C.D = &dumps;
+        C.half = false;
+        C.want.clear();
+        C.only.clear();
+        for (const auto & w : present) {
+            C.want.insert(C.prefix + w + ".weight");
+            C.only.insert(C.prefix + w + ".weight");
+        }
+        if (sd.group) {
+            C.want.insert("moe_weights");
+            if (!A->shexp_gate_node.empty() && present.size() > 1) {
+                C.want.insert("shexp_gate");
+            }
+        }
+        C.direct.clear();
+        for (const auto & direct : A->direct_inputs)
+            if (C.only.count(C.prefix + direct.weight + ".weight")) C.direct.push_back(direct);
+        C.want_moe = sd.group;
+        // the values of a gated delta product: only a layer that has the convolution of the state (an attention layer takes this stage as a plain one)
+        C.gdp = sd.gdp && tmap.count(C.prefix + "ssm_conv1d.weight");
+        if (C.gdp) {
+            C.want.insert("gdp_gamma");
+            C.want.insert("gdp_silu_v");
+            // the taps of the convolution, [channels][K] (the tap of the current token last, as ggml_ssm_conv has them): the group search takes the rows of its values
+            dumps.gdp = { (int64_t) hp.ssm_n_group, (int64_t) hp.ssm_householder_count, (int64_t) (hp.ssm_d_inner / hp.ssm_n_group),
+                          (int64_t) hp.ssm_n_group * hp.ssm_d_state * (1 + hp.ssm_householder_count) };
+            const ggml_tensor * cw = tmap.at(C.prefix + "ssm_conv1d.weight");
+            auto & geo = dumps.writer_conv["ssm_conv1d"];
+            geo.K = cw->ne[0]; geo.channels = cw->ne[1];
+            geo.taps.resize(size_t(geo.K * geo.channels));
+            if (cw->type == GGML_TYPE_F32) {
+                ggml_backend_tensor_get(cw, geo.taps.data(), 0, geo.taps.size() * sizeof(float));
+            } else {
+                const auto * traits = ggml_get_type_traits(cw->type);
+                if (!traits || !traits->to_float) throw std::runtime_error("the convolution of the state has a type that does not widen to f32");
+                const auto bytes = raw(cw);
+                traits->to_float(bytes.data(), geo.taps.data(), (int64_t) geo.taps.size());
+            }
+        }
+        // the tensors that write into the stream are pulled also to the distance the stream already has where they write: the one that closes the
+        // attention (convolution) block to the distance it entered the layer with, the one that closes the feed-forward block (the routed and shared
+        // experts as a group) to the distance the stream had after the attention block, which the capture takes from the graph
+        auto has = [&](const char * w) { return std::find(present.begin(), present.end(), w) != present.end(); };
+        sc.closes_attn = std::any_of(A->attention_writers.begin(), A->attention_writers.end(), [&](const auto & w) { return has(w.c_str()); });
+        sc.closes_ffn = sd.group || std::any_of(A->feedforward_writers.begin(), A->feedforward_writers.end(), [&](const auto & w) { return has(w.c_str()); });
+        C.fold_dense = kind == 1;
+        C.fold_group = kind == 2;
+        C.route_name = C.prefix + present.front() + ".weight";
+        sc.local_fold = kind != 0;
+        if (sc.local_fold) configure_fold(l, k, kind, dumps);
+        C.mid = use_ref && !coadapt && !A->mid_nodes.empty() && sc.closes_ffn;
+        // the attention writer takes back the distance of the base it writes onto, which the graph shows as its own node;
+        // on a block start there is no such base (the earlier stream joins the mixed blocks and is not written onto)
+        const bool block_start = bs > 0 && l % bs == 0;
+        C.entry_required = false;
+        C.entry = use_ref && !coadapt && !A->entry_node.empty() && sc.closes_attn;
+        if (C.entry) C.entry_required = !block_start;
+        // the stage waits for the residual observers it needs: without them the graph would stop at the last weight
+        if (C.mid && !A->entry_node.empty()) C.want.insert("stream_mid");
+        if (C.entry && C.entry_required) C.want.insert("stream_entry");
+        // with hyper-connections the block is written into every stream with its own weight, taken from the quantized model: the weights of the
+        // block that this stage closes come after its matmul in the graph, so the stage waits for them
+        C.hcw = use_ref && !A->hc_weight_node.empty() && !A->mid_nodes.empty() && (sc.closes_attn || sc.closes_ffn);
+        if (C.hcw) {
+            C.mid = false; // the paired post-combination base supersedes the layer-entry/midpoint drift
+            C.want.erase("stream_mid");
+            C.want.insert(sc.closes_attn ? "hc_post_w.0" : "hc_post_w.1");
+            C.want.insert(sc.closes_attn ? "hc_residual.0" : "hc_residual.1");
+        }
+        return sc;
+    };
+    // the vanilla run of the same capture: the bf16 tensors, the dumps of the reference into `ref`, paired with the quantized ones
+    auto configure_reference = [&](const stage_capture & sc, size_t k, optiq_dumps & quantized, optiq_dumps & ref) {
+        C.D = &ref; C.half = true;
+        C.paired = A->stages[k].group ? nullptr : &quantized;   // groups use the vanilla routing/output, not an elementwise input delta
+        C.paired_stream = &quantized;
+        if (C.hcw) C.want.insert(sc.closes_attn ? "hc_block_out.0" : "hc_block_out.1");
+    };
+    // The first stage of layer L + 1 captured on the carry of layer L: the graph of the carry goes on through L + 1, which is still
+    // on its bf16 weights, so its quantized run gives the inputs of that stage as its own capture would (the same stream, the
+    // same kept block starts), and its vanilla run the vanilla ones (from the vanilla output of L itself rather than from the
+    // carried stream minus its bf16 distance). Two decodes of a layer fewer. OPTIQ_FUSE=0: every stage captures for itself
+    const bool fuse_carry = !(getenv("OPTIQ_FUSE") && !strcmp(getenv("OPTIQ_FUSE"), "0"));
+    int fused_layer = -1;
+    size_t fused_stage = 0;
+    optiq_dumps fused_D, fused_Dv;
     for (int L = sweep_from; L <= to; ++L) {
         const auto t_layer = std::chrono::steady_clock::now();
         const bool ple_layer = is_ple_layer(L);
@@ -1997,59 +2149,20 @@ static int main_impl(int argc, char ** argv) {
             const int kind = writer_kind(L, si, present, coadapt);
             if (coadapt && !kind) continue;
             C.stage = stage;
-            optiq_progress stage_progress("L" + std::to_string(L) + "/S" + std::to_string(stage) + "/" + std::to_string(A->stages.size()) + " " + present.front(), 0, true, "steps",
-                                          stage_count[si] ? stage_sum[si] / stage_count[si] : 0);
+            std::atomic<int> stage_phase{0};
+            optiq_progress stage_progress(optiq_log::scope(L, stage), present.front(), 3, true, "", 0, [&] {
+                const char * phases[] = {"capture", "search", "install", "complete"};
+                return phases[stage_phase.load()];
+            });
             // the end of the previous stage: its dumps are freed; hand the allocator's leftovers back and say what the run holds
             optiq_mem::trim_heap();
-            LOG_INF("layer %d stage %d: %s\n", L, stage, optiq_mem::report().c_str());
+            if (optiq_log::full()) LOG_INF("layer %d stage %d: %s\n", L, stage, optiq_mem::report().c_str());
             optiq_dumps D;
-            C.D = &D;
-            C.want.clear();
-            C.only.clear();
-            for (const auto & w : present) {
-                C.want.insert(C.prefix + w + ".weight");
-                C.only.insert(C.prefix + w + ".weight");
-            }
-            if (sd.group) {
-                C.want.insert("moe_weights");
-                if (!A->shexp_gate_node.empty() && present.size() > 1) {
-                    C.want.insert("shexp_gate");
-                }
-            }
-            C.direct.clear();
-            for (const auto & direct : A->direct_inputs)
-                if (C.only.count(C.prefix + direct.weight + ".weight")) C.direct.push_back(direct);
-            C.want_moe = sd.group;
-            // the tensors that write into the stream are pulled also to the distance the stream already has where they write: the one that closes the
-            // attention (convolution) block to the distance it entered the layer with, the one that closes the feed-forward block (the routed and shared
-            // experts as a group) to the distance the stream had after the attention block, which the capture takes from the graph
+            const stage_capture sc = configure_capture(L, si, kind, D);
+            const bool closes_attn = sc.closes_attn, local_fold = sc.local_fold;
             auto has = [&](const char * w) { return std::find(present.begin(), present.end(), w) != present.end(); };
-            const bool closes_attn = std::any_of(A->attention_writers.begin(), A->attention_writers.end(), [&](const auto & w) { return has(w.c_str()); });
-            const bool closes_ffn = sd.group || std::any_of(A->feedforward_writers.begin(), A->feedforward_writers.end(), [&](const auto & w) { return has(w.c_str()); });
-            C.fold_dense = kind == 1;
-            C.fold_group = kind == 2;
-            C.route_name = C.prefix + present.front() + ".weight";
-            const bool local_fold = kind != 0;
-            if (local_fold) configure_fold(L, si, kind, D);
-            C.mid = use_ref && !coadapt && !A->mid_nodes.empty() && closes_ffn;
-            // the attention writer takes back the distance of the base it writes onto, which the graph shows as its own node;
-            // on a block start there is no such base (the earlier stream joins the mixed blocks and is not written onto)
-            const bool block_start = bs > 0 && L % bs == 0;
-            C.entry_required = false;
-            C.entry = use_ref && !coadapt && !A->entry_node.empty() && closes_attn;
-            if (C.entry) C.entry_required = !block_start;
-            // the stage waits for the residual observers it needs: without them the graph would stop at the last weight
-            if (C.mid && !A->entry_node.empty()) C.want.insert("stream_mid");
-            if (C.entry && C.entry_required) C.want.insert("stream_entry");
-            // with hyper-connections the block is written into every stream with its own weight, taken from the quantized model: the weights of the
-            // block that this stage closes come after its matmul in the graph, so the stage waits for them
-            C.hcw = use_ref && !A->hc_weight_node.empty() && !A->mid_nodes.empty() && (closes_attn || closes_ffn);
-            if (C.hcw) {
-                C.mid = false; // the paired post-combination base supersedes the layer-entry/midpoint drift
-                C.want.erase("stream_mid");
-                C.want.insert(closes_attn ? "hc_post_w.0" : "hc_post_w.1");
-                C.want.insert(closes_attn ? "hc_residual.0" : "hc_residual.1");
-            }
+            // its capture rode on the carry of the layer before: the quantized and the vanilla dumps are made
+            const bool fused = fused_layer == L && fused_stage == si && !coadapt;
             // the same nodes on the vanilla stream: the layer on its bf16 weights (the stages before this one swapped back), from the carried
             // stream minus its distance from the vanilla one. At layer 0 before any swap the two are one run, and the reference is the capture
             optiq_dumps Dv;
@@ -2063,6 +2176,10 @@ static int main_impl(int argc, char ** argv) {
                 C.measured_loss = next_loss;
                 C.measured_drift.reset();
                 next_layer = next_stage = -1;
+            } else if (fused) {
+                D = std::move(fused_D);
+                fused_D = optiq_dumps{};
+                fused_layer = -1;
             } else {
                 if (coadapt) { C.measure_exit=true; C.measured_loss=0; C.measured_drift=std::make_shared<optiq_buffer<uint16_t>>(); }
                 run_all(enter, nullptr, &blocks_in);
@@ -2092,7 +2209,11 @@ static int main_impl(int argc, char ** argv) {
                 if (geometry.head) D.pull[name] = std::move(geometry);
             }
             if (use_ref && !coadapt && !(enter == nullptr && layer_q.empty())) {
-                if (local_fold && writer_v_stage == si) {
+                if (fused) {
+                    // taken in the vanilla run of the carry of the layer before, on the bf16 weights of this one
+                    Dv = std::move(fused_Dv);
+                    fused_Dv = optiq_dumps{};
+                } else if (local_fold && writer_v_stage == si) {
                     // taken in the vanilla decode of the stage before: the layer was on its bf16 weights there as it would be here
                     Dv = std::move(writer_v);
                     writer_v = optiq_dumps{};
@@ -2112,10 +2233,7 @@ static int main_impl(int argc, char ** argv) {
                         configure_side(next_side, L, next, next_kind, writer_v);
                     }
                     to_vanilla();
-                    C.D = &Dv; C.half = true;
-                    C.paired = sd.group ? nullptr : &D;           // groups use the vanilla routing/output, not an elementwise input delta
-                    C.paired_stream = &D;
-                    if (C.hcw) C.want.insert(closes_attn ? "hc_block_out.0" : "hc_block_out.1");
+                    configure_reference(sc, si, D, Dv);
                     run_all(enter, nullptr, &blocks_in, false, &delta_in, 0, SIZE_MAX, &blocks_delta);
                     if (next_kind) writer_v_stage = next;
                     C.paired = nullptr;
@@ -2195,7 +2313,9 @@ static int main_impl(int argc, char ** argv) {
                 D.writer_conv[C.prefix + wc.first + ".weight"] = std::move(conv);
             }
             const auto t1 = std::chrono::steady_clock::now();
+            stage_phase = 1;
             stage_progress.set(1); // capture complete; quantization follows
+            stage_progress.stop(); // the tensor or group reports search progress
             C.only.clear();
             C.want.clear();
             C.want_moe = false;
@@ -2272,6 +2392,7 @@ static int main_impl(int argc, char ** argv) {
             }
             Dv.mem.clear();
             const auto t2 = std::chrono::steady_clock::now();
+            stage_phase = 2;
             stage_progress.set(2); // search complete; install the quantized rows
             bool padded = false;
             for (const auto & w : present) {
@@ -2293,7 +2414,7 @@ static int main_impl(int argc, char ** argv) {
                 if (use_ref && !ctx_other) { ctx_other = ctx; ctx = nullptr; }
                 new_ctx(start, stop);
             }
-            LOG_INF("layer %d stage %d: capture %.1f s, quantize %.1f s\n", L, stage,
+            optiq_log::write(stderr, optiq_log::scope(L, stage), optiq_log::tone::complete, "capture %7.1fs | search %7.1fs",
                     std::chrono::duration<double>(t1 - t0).count(), std::chrono::duration<double>(t2 - t1).count());
             C.D = nullptr;
             {
@@ -2303,12 +2424,16 @@ static int main_impl(int argc, char ** argv) {
                 if (!ple_layer) { stage_sum[si] += took; ++stage_count[si]; }
                 ++stages_done;
             }
+            stage_phase = 3;
             stage_progress.finish();
             bool known = false;
             const double remaining = estimate(L, (int) si, true, known);
-            LOG_INF("progress overall: stages %d/%d, layer %d/%d, elapsed %s, ETA~ %s\n", stages_done, stages_total, L - from + 1, to - from + 1,
+            if (optiq_log::bars_enabled()) optiq_log::write(stderr, "OptiQ", optiq_log::tone::progress,
+                    "%s | elapsed %s | ETA %s | layer %*d/%d | stages %*d/%d",
+                    optiq_bar(stages_done, stages_total).c_str(),
                     optiq_duration(std::chrono::duration<double>(std::chrono::steady_clock::now() - run_start).count()).c_str(),
-                    known ? optiq_duration(remaining).c_str() : "learning (waiting for first complete layer)");
+                    optiq_duration(known ? remaining : -1, true).c_str(), int(std::to_string(to - from + 1).size()), L - from + 1, to - from + 1,
+                    int(std::to_string(stages_total).size()), stages_done, stages_total);
         }
         if (in_core && L == loop_end - 1 && use_ref && quantize && !coadapt) {
             coadapt=true; L=loop_start-1; continue;
@@ -2360,6 +2485,38 @@ static int main_impl(int argc, char ** argv) {
         if (!replay_prefix && !in_core) {                       // replay modes reconstruct all auxiliary state from the prefix; inside a
             C.stage = 0;                                         // looped core the stream that enters the next stage is the prelude again
             const auto carry_start = std::chrono::steady_clock::now();
+            // the first stage of layer L + 1 rides on this carry when the graph of the carry, run on through L + 1, is the graph
+            // that stage would have: an ordinary layer of the sweep that starts at itself (no cache of an earlier layer), with no
+            // saved rows to install on entry, and one context for this layer (no padded rows)
+            const int next = L + 1;
+            size_t next_si = SIZE_MAX;
+            if (fuse_carry && quantize && !coadapt && next <= to && next >= from && !ctx_other && graph_start(next) == next &&
+                !(loop_mode && next >= loop_start && next < loop_end)) {
+                bool pending_rows = false;
+                const std::string pfx = "blk." + std::to_string(next) + ".";
+                for (const auto & kv : g_res.pending) pending_rows = pending_rows || kv.first.compare(0, pfx.size(), pfx) == 0;
+                for (size_t k = 0; !pending_rows && next_si == SIZE_MAX && k < A->stages.size(); ++k)
+                    if (stage_exists(next, k) && !stage_weights(next, k).empty()) next_si = k;
+                if (pending_rows || (next_si != SIZE_MAX && writer_kind(next, next_si, stage_weights(next, next_si), false) != 0)) next_si = SIZE_MAX;
+            }
+            capture fused_q, fused_v;                             // the captures of that stage on the quantized and the vanilla carry
+            struct side_reset { ~side_reset() { side = nullptr; } } fused_guard;
+            const bool fusing = next_si != SIZE_MAX;
+            if (fusing) {
+                new_ctx(start, next);                             // the graph of the carry goes on through layer L + 1
+                fused_D = optiq_dumps{}; fused_Dv = optiq_dumps{};
+                for (capture * s : { &fused_q, &fused_v }) {
+                    *s = capture{};
+                    s->n_phys = C.n_phys; s->loop_start = C.loop_start; s->loop_end = C.loop_end; s->n_batches = C.n_batches;
+                    side = s;
+                    side_swap swap;
+                    const stage_capture fc = configure_capture(next, next_si, 0, fused_D);
+                    C.stage = (int) next_si + 1;
+                    if (s == &fused_v) configure_reference(fc, next_si, fused_D, fused_Dv);
+                }
+                side = nullptr;
+                LOG_INF("layer %d: the carry captures stage %zu of layer %d\n", L, next_si + 1, next);
+            }
             if (use_ref) {
                 // The carry with the reference: over a group of batches the quantized layer, then the bf16 layer from the vanilla stream, and the new
                 // distance from the two outputs; replace the group's old distance in place and release its input. Only one group's vanilla
@@ -2370,9 +2527,12 @@ static int main_impl(int argc, char ** argv) {
                 std::vector<optiq_drift::sample> rel;           // token diagnostics; first positions are retained and labelled by sequence offset
                 for (size_t gb = 0; gb < nb;) {
                     const size_t ge = std::min(nb, gb + group);
+                    side = fusing ? &fused_q : nullptr;
                     run_all(enter, &stream_out, &blocks_in, false, nullptr, gb, ge);
                     to_vanilla();
+                    side = fusing ? &fused_v : nullptr;
                     run_all(enter, &v_out, &blocks_in, false, &delta_in, gb, ge, &blocks_delta);
+                    side = nullptr;
                     to_quant();
                     const size_t c_lo = gb * par, c_hi = std::min(chunks.size(), ge * par);
                     size_t bytes = 0;
@@ -2420,11 +2580,21 @@ static int main_impl(int argc, char ** argv) {
                 const auto radial = optiq_drift::summarize(rel, seq_len, [](const auto & x) { return std::fabs(x.radial); });
                 const auto radial_signed = optiq_drift::summarize(rel, seq_len, [](const auto & x) { return x.radial; });
                 const auto perpendicular = optiq_drift::summarize(rel, seq_len, [](const auto & x) { return x.perpendicular; });
-                LOG_INF("layer %d: stream drift p99.9 all %.5g, non-first %.5g; first p50/p95/max %.5g/%.5g/%.5g; first share of top 0.1%% %.2f%%\n",
-                        L, all.all999, all.nonfirst999, all.first50, all.first95, all.firstmax, 100 * optiq_drift::tail_share(all));
-                LOG_INF("layer %d: unit-gamma RMS drift p99.9 all/non-first %.5g/%.5g; |radial| %.5g/%.5g; perpendicular %.5g/%.5g\n",
-                        L, normalized.all999, normalized.nonfirst999, radial.all999, radial.nonfirst999, perpendicular.all999, perpendicular.nonfirst999);
-                LOG_INF("layer %d: signed radial drift mean %.5g, median %.5g\n", L, radial_signed.mean, radial_signed.all50);
+                optiq_log::write(stderr, optiq_log::scope(L) + " drift", optiq_log::tone::complete,
+                    "%-21s %12s %14s\n"
+                    "%-21s %12.5g %14.5g\n"
+                    "%-21s %12.5g %14.5g\n"
+                    "%-21s %12.5g %14.5g\n"
+                    "%-21s %12.5g %14.5g\n"
+                    "First token | p50 %12.5g | p95 %12.5g | max %12.5g | share of top 0.1%% %6.2f%%\n"
+                    "Signed radial | mean %12.5g | median %12.5g",
+                    "Metric", "p99.9 all", "p99.9 non-BOS",
+                    "Stream", all.all999, all.nonfirst999,
+                    "Unit-gamma RMS", normalized.all999, normalized.nonfirst999,
+                    "  |Radial|", radial.all999, radial.nonfirst999,
+                    "  Perpendicular", perpendicular.all999, perpendicular.nonfirst999,
+                    all.first50, all.first95, all.firstmax, 100 * optiq_drift::tail_share(all),
+                    radial_signed.mean, radial_signed.all50);
                 const std::string stats_path = out + "/L" + std::to_string(L) + ".drift.json";
                 std::ofstream stats(stats_path);
                 if (!stats) throw std::runtime_error("cannot write drift statistics: " + stats_path);
@@ -2437,8 +2607,11 @@ static int main_impl(int argc, char ** argv) {
                 stats.close();
                 if (!stats) throw std::runtime_error("cannot finish drift statistics: " + stats_path);
             } else {
+                side = fusing ? &fused_q : nullptr;
                 run_all(enter, &stream_out, &blocks_in, enter == &stream_in);
+                side = nullptr;
             }
+            if (fusing) { fused_layer = next; fused_stage = next_si; }
             const double carried = std::chrono::duration<double>(std::chrono::steady_clock::now() - carry_start).count();
             cur_elapsed += carried;
             if (carry_count) cur_normal += carry_sum / carry_count; else cur_normal_known = false;
@@ -2460,14 +2633,19 @@ static int main_impl(int argc, char ** argv) {
         }
         save_recipe(L);
         optiq_mem::shed();
-        LOG_INF("layer %d: %s\n", L, optiq_mem::report().c_str());
-        LOG_INF("layer %d done in %.1f s\n", L, std::chrono::duration<double>(std::chrono::steady_clock::now() - t_layer).count());
+        if (optiq_log::full()) LOG_INF("layer %d: %s\n", L, optiq_mem::report().c_str());
+        optiq_log::write(stderr, optiq_log::scope(L), optiq_log::tone::complete, "layer complete | %.1fs",
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - t_layer).count());
         if (carried_only) continue;
         if (ple_layer && cur_normal_known && cur_normal > 0) { ple_scale_sum += cur_elapsed / cur_normal; ++ple_seen; }
         bool layer_eta_known = false;
         const double layer_eta = estimate(L, (int) A->stages.size() - 1, false, layer_eta_known);
-        LOG_INF("progress overall: layers %d/%d, stages %d/%d, ETA~ %s%s\n", L - from + 1, to - from + 1, stages_done, stages_total,
-                layer_eta_known ? optiq_duration(layer_eta).c_str() : "learning",
+        if (optiq_log::bars_enabled()) optiq_log::write(stderr, "OptiQ", optiq_log::tone::complete,
+                "%s | elapsed %s | ETA %s | layers %*d/%d | stages %*d/%d%s",
+                optiq_bar(L - from + 1, to - from + 1, L == to).c_str(),
+                optiq_duration(std::chrono::duration<double>(std::chrono::steady_clock::now() - run_start).count()).c_str(),
+                optiq_duration(layer_eta_known ? layer_eta : -1, true).c_str(), int(std::to_string(to - from + 1).size()), L - from + 1, to - from + 1,
+                int(std::to_string(stages_total).size()), stages_done, stages_total,
                 layer_eta_known && !ple_seen && ple_pending(L) ? " (a PLE layer still to come is counted at 4x)" : "");
     }
     save_recipe(to);

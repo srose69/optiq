@@ -19,4 +19,6 @@ static const optiq_arch optiq_arch_qwen3moe = {
         { "attn_k", "attn_k_norm", optiq_norm_layout::key },
         { "attn_qkv", "attn_q_norm", optiq_norm_layout::qkv_qk },
     },
+    false, {}, { "attn_output", "ssm_out", "shortconv.out_proj" }, { "ffn_down" }, {}, false, false, {}, "",
+    { { "ffn_gate_exps", "ffn_up_exps", optiq_act::silu } },
 };

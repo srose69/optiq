@@ -25,7 +25,7 @@
 // Track every temporary allocation, including the ones made before an error.
 // Explicit frees remove entries; persistent shared-A state must be detached.
 struct oq_cuda_allocations;
-static thread_local oq_cuda_allocations * oq_current_allocations = nullptr;
+inline thread_local oq_cuda_allocations * oq_current_allocations = nullptr;       // (inline: one for all the translation units of the engine)
 struct oq_cuda_allocations {
     struct entry { void * p; int device; size_t bytes; };
     std::vector<entry> live;
@@ -69,7 +69,7 @@ static size_t oq_env_mb(const char * key, size_t fallback) {
 // How many calls run on one device at the same time. One, unless a stage whose workers are independent (the row shards of the
 // MoE group) asks for more through optiq_engine_set_device_workers while no call is in flight; the workspace of a call is that
 // share of the device. A call that is already inside (the same thread) does not take a second slot.
-static std::atomic<int> & oq_device_workers() { static std::atomic<int> w{1}; return w; }
+inline std::atomic<int> & oq_device_workers() { static std::atomic<int> w{1}; return w; }
 class oq_device_guard {
     struct slots { std::mutex mu; std::condition_variable cv; int used = 0; };
     static slots & of(int device) { static slots s[16]; return s[std::max(0, std::min(device, 15))]; }
@@ -205,9 +205,10 @@ static inline void oq_host_free(float * p, size_t bytes) {
 }
 struct oq_tile_set {
     int device = -1;
-    size_t capacity = 0;
+    size_t capacity = 0, element_size = 0;
     float * host[2] = {nullptr, nullptr};
     float * dev[2] = {nullptr, nullptr};
+    float * wide = nullptr;
     cudaEvent_t ready[2] = {nullptr, nullptr}, consumed[2] = {nullptr, nullptr};
     cudaStream_t copy = nullptr;
     bool held() const { return copy != nullptr; }
@@ -220,15 +221,16 @@ struct oq_tile_set {
             if (ready[i]) cudaEventDestroy(ready[i]);
             if (consumed[i]) cudaEventDestroy(consumed[i]);
         }
+        if (wide) cudaFree(wide);
         cudaStreamDestroy(copy);
         cudaSetDevice(original);
         *this = oq_tile_set();
     }
     ~oq_tile_set() { release(); }
 };
-static thread_local oq_tile_set oq_tiles_cached;
+inline thread_local oq_tile_set oq_tiles_cached;
 
-__global__ void oq_k_bf16_to_f32(const uint16_t * src, float * dst, int64_t n) {
+static __global__ void oq_k_bf16_to_f32(const uint16_t * src, float * dst, int64_t n) {       // (static: a copy in every file of the engine that includes this)
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __uint_as_float((uint32_t) src[i] << 16);
 }
@@ -276,9 +278,10 @@ public:
         if (copy && complete) {                           // idle and fully built: keep it for the next call of this thread
             oq_tile_set & c = oq_tiles_cached;
             c.release();
-            c.device = device; c.capacity = slot_bytes; c.copy = copy;
+            c.device = device; c.capacity = slot_bytes; c.element_size = esz; c.copy = copy; c.wide = wide;
             for (int i = 0; i < 2; ++i) { c.host[i] = slots[i].host; c.dev[i] = slots[i].device; c.ready[i] = slots[i].ready; c.consumed[i] = slots[i].consumed; }
             copy = nullptr;
+            wide = nullptr;
         } else {
             for (auto & s : slots) {
                 if (s.device) cudaFree(s.device);
@@ -292,21 +295,12 @@ public:
         cudaSetDevice(original);
     }
     int64_t capacity() const { return tile; }
-    // a bf16 source [T][n]: the same tiles (in rows) as a float source of the same budget, widened on the device; not kept for the next call
+    // A BF16 source uses the same rows per tile and reuses the staging and widening buffers between calls.
     cudaError_t init16(const uint16_t * a, int64_t T, int n, size_t bytes) {
-        if (source || !a || T <= 0 || n <= 0 || !bytes) return cudaErrorInvalidValue;
+        if (source || segmented || !a || T <= 0 || n <= 0 || !bytes) return cudaErrorInvalidValue;
         source = reinterpret_cast<const float *>(a); esz = sizeof(uint16_t); count = T; width = n; cudaGetDevice(&device);
         tile = std::min<int64_t>(T, std::min<int64_t>(INT_MAX, std::max<size_t>(1, bytes / (size_t(n) * sizeof(float)))));
-        const size_t size = size_t(tile) * n * esz;
-        slot_bytes = size;
-        auto e = cudaStreamCreateWithFlags(&copy, cudaStreamNonBlocking); if (e != cudaSuccess) return e;
-        for (auto & s : slots) {
-            e = oq_host_alloc(&s.host, size); if (e != cudaSuccess) return e;
-            e = cudaMalloc((void **) &s.device, size); if (e != cudaSuccess) return e;
-            e = cudaEventCreateWithFlags(&s.ready, cudaEventDisableTiming); if (e != cudaSuccess) return e;
-            e = cudaEventCreateWithFlags(&s.consumed, cudaEventDisableTiming); if (e != cudaSuccess) return e;
-        }
-        return cudaMalloc((void **) &wide, size_t(tile) * n * sizeof(float));
+        return init_slots(size_t(tile) * n * esz);
     }
     // direct: `a` is registered with the driver (oq_pinned_range); its tiles go to the device without a staging copy
     cudaError_t init(const float * a, int64_t T, int n, size_t bytes, bool read_in_place = false, const optiq_activation_source * rows = nullptr) {
@@ -314,13 +308,18 @@ public:
             (rows && (!rows->row || rows->width <= 0 || rows->width > n || read_in_place))) return cudaErrorInvalidValue;
         segmented = rows; source = a; count = T; width = n; cudaGetDevice(&device);
         tile = std::min<int64_t>(T, std::min<int64_t>(INT_MAX, std::max<size_t>(1, bytes / (size_t(n) * sizeof(float)))));
-        const size_t size = size_t(tile) * n * sizeof(float);
-        slot_bytes = size;
         direct = read_in_place;
+        return init_slots(size_t(tile) * n * esz);
+    }
+private:
+    cudaError_t init_slots(size_t size) {
+        slot_bytes = size;
+        const bool bf16 = esz == sizeof(uint16_t);
         oq_tile_set & c = oq_tiles_cached;
-        if (!direct && c.held() && c.device == device && c.capacity >= size && c.capacity <= 2 * size + (size_t(8) << 20)) {
+        if (!direct && c.held() && c.device == device && c.element_size == esz &&
+            c.capacity >= size && (bf16 ? c.capacity == size : c.capacity <= 2 * size + (size_t(8) << 20))) {
             slot_bytes = c.capacity;                  // same-sized set of an earlier call
-            copy = c.copy;
+            copy = c.copy; wide = c.wide;
             for (int i = 0; i < 2; ++i) { slots[i].host = c.host[i]; slots[i].device = c.dev[i]; slots[i].ready = c.ready[i]; slots[i].consumed = c.consumed[i]; }
             c = oq_tile_set(); c.device = -1;         // ownership moved: the cache must not free them
             complete = true;
@@ -334,9 +333,14 @@ public:
             e = cudaEventCreateWithFlags(&s.ready, cudaEventDisableTiming); if (e != cudaSuccess) return e;
             e = cudaEventCreateWithFlags(&s.consumed, cudaEventDisableTiming); if (e != cudaSuccess) return e;
         }
+        if (bf16) {
+            e = cudaMalloc((void **) &wide, size_t(tile) * width * sizeof(float));
+            if (e != cudaSuccess) return e;
+        }
         complete = !direct;                               // an in-place set holds no pinned slots worth keeping
         return cudaSuccess;
     }
+public:
     template<class F> int each(F && compute) {
         const auto pass_start = std::chrono::steady_clock::now();
         struct pass_time {

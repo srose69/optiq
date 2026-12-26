@@ -22,6 +22,10 @@ struct optiq_stage {
     // router weights and the shared expert gate; a shared expert whose output width differs from the routed one (latent
     // MoE) is scored at its own output instead
     bool group = false;
+    // the values of a gated delta product (weights = { the value projection }): the r updates of a token write into the state of a head, so
+    // the values of the updates of one head and channel add up on the output (optiq-gdp.h) like the experts of a MoE: an output group per
+    // head, a member per update, scored through the convolution of the channel (its taps and the derivative of its activation)
+    bool gdp = false;
 };
 
 // Direct normalization consumers of a projection's output. Convolutions, gates,
@@ -37,6 +41,17 @@ struct optiq_norm_projection {
 struct optiq_direct_input {
     std::string weight, node;            // explicitly exposed pre-operation input, no layer prefix
     int group_axis = 0;                 // 1: [n, group, token] -> independent one-row matrices
+};
+
+// The nonlinearity between the projections of a feed-forward block (dense, routed experts, shared expert) and its down projection:
+// h = act(gate x) * (up x), or, with no gate, h = act(up x). The error of a row of the gate or of the up reaches the output multiplied by the derivative
+// of this (the factor of the row and the token, optiq_factor of the engine), so the stage that quantizes them needs to know it. Weights are
+// tensor basenames; the entry applies to the layers that have them (the gate and the up are one entry, or one of them for a gated pair is missing: no entry).
+enum class optiq_act { silu, gelu, gelu_erf, relu, relu_sqr };
+struct optiq_activation {
+    std::string gate;                  // empty: no gate
+    std::string up;
+    optiq_act act = optiq_act::silu;
 };
 
 struct optiq_arch {
@@ -75,6 +90,8 @@ struct optiq_arch {
     // visits, the distance at the last visit); a layer without the node writes onto nothing (a block start) and takes back
     // nothing. Empty: the attention writer takes back the distance the layer entered with
     std::string entry_node;
+    // the activations of the feed-forward blocks (above); empty: the rows of the projections are scored at their own output
+    std::vector<optiq_activation> activations;
 };
 
 const optiq_arch * optiq_arch_find(const std::string & name);

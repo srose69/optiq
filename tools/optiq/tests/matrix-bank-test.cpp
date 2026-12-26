@@ -61,8 +61,8 @@ int main() {
             const char * name = direct ? dot->name : batched->name;
             if (direct) { dump->weight_rows = 1; dump->weight_groups = groups; }
             D.mem[name] = dump;
-            std::map<std::string, std::vector<uint8_t>> q;
-            check(optiq_run_stage(0, direct ? 2 : 6, 0, D, &q, "", GGML_TYPE_Q4_K) == 0, "matrix-bank stage failed");
+            std::map<std::string, optiq_buffer<uint8_t>> q;
+            check(optiq_run_stage_buffered(0, direct ? 2 : 6, 0, D, &q, "", GGML_TYPE_Q4_K) == 0, "matrix-bank stage failed");
             const int output_rows = direct ? groups : rows * groups;
             check(q.count(name) == 1 && q.at(name).size() == ggml_row_size(GGML_TYPE_Q4_K, n) * output_rows, "matrix bank lost or duplicated weight rows");
             std::vector<float> values(size_t(output_rows) * n);
@@ -75,7 +75,7 @@ int main() {
         // the same search result as a reference retaining both BF16 buffers.
         std::vector<float> aq(size_t(T) * (n - 1)), av(aq.size());
         for (size_t i = 0; i < aq.size(); ++i) { av[i] = normal(rng); aq[i] = av[i] + float(int(i % 5) - 2) / 128; }
-        std::vector<uint8_t> full_result;
+        optiq_buffer<uint8_t> full_result;
         for (bool delta_only : {false, true}) {
             optiq_dumps D, V;
             auto q = std::make_shared<optiq_dump>(), v = std::make_shared<optiq_dump>();
@@ -85,8 +85,8 @@ int main() {
             optiq_reference::append(*v, q.get(), av.data(), 0, av.size(), av.size(),
                 [](size_t count, auto && fn) { fn(0, count); });
             D.mem[dense->name] = q; V.mem[dense->name] = v;
-            std::map<std::string, std::vector<uint8_t>> result;
-            check(optiq_run_stage(0, 7, 0, D, &result, "", GGML_TYPE_Q4_K, &V) == 0, "padded reference stage failed");
+            std::map<std::string, optiq_buffer<uint8_t>> result;
+            check(optiq_run_stage_buffered(0, 7, 0, D, &result, "", GGML_TYPE_Q4_K, &V) == 0, "padded reference stage failed");
             check(v->C == n && v->values() == size_t(T) * n && v->delta.size() == v->values(), "reference padding lost its shape/delta");
             check(!delta_only || v->Xh.empty(), "delta-only padding allocated reference activations");
             for (int t = 0; t < T; ++t) {
@@ -96,8 +96,10 @@ int main() {
                     check(v->delta[size_t(t) * n + k] == optiq_reference::bf16(aq[i] - av[i]), "padding changed a paired delta");
                 }
             }
-            if (!delta_only) full_result = result.at(dense->name);
-            else check(result.at(dense->name) == full_result, "delta-only reference changed the padded dense search result");
+            const auto & dense_result = result.at(dense->name);
+            if (!delta_only) full_result = dense_result;
+            else check(dense_result.size() == full_result.size() && std::equal(dense_result.begin(), dense_result.end(), full_result.begin()),
+                       "delta-only reference changed the padded dense search result");
         }
         // Reordered routing must pair by token and expert, not by slot. The
         // shared expert exercises its separate input path at the same time.
@@ -125,8 +127,8 @@ int main() {
             D.mem[routed->name] = q; V.mem[routed->name] = v;
             D.mem[shared->name] = qs; V.mem[shared->name] = vs;
             D.mem["moe_weights"] = V.mem["moe_weights"] = coeff;
-            std::map<std::string, std::vector<uint8_t>> result;
-            check(optiq_run_stage(0, 11, 0, D, &result, "", GGML_TYPE_Q8_0, &V) == 0, "MoE reference precision stage failed");
+            std::map<std::string, optiq_buffer<uint8_t>> result;
+            check(optiq_run_stage_buffered(0, 11, 0, D, &result, "", GGML_TYPE_Q8_0, &V) == 0, "MoE reference precision stage failed");
             for (auto * tensor : {routed, shared}) {
                 check(result.count(tensor->name) == 1, "MoE reference lost a member");
                 std::vector<float> values(ggml_nelements(tensor));

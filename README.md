@@ -41,9 +41,9 @@ to a model family (its stages, the nodes of its graph, the layer cut) is a small
 
 **Relation to GPTQ.** GPTQ and OptiQ start from the same object. The squared output error of a row is $`e^\top G e`$, with $`G`$ the Gram
 matrix of the inputs, which GPTQ calls the Hessian of the layer's reconstruction error. GPTQ rounds the columns of a weight one after another
-on a uniform integer grid and passes each rounding error on to the columns still to come. OptiQ keeps $`G`$ and searches the parameters of the ggml
-formats directly (codes or codebook entries, sub-block multipliers, fp16 scales), scoring every move on the exact empirical distribution of the output error and not
-only on its second moment, so the worst tokens are protected as well. The result is an ordinary GGUF.
+on a uniform integer grid and passes each rounding error on to the columns still to come. OptiQ searches the parameters of the ggml
+formats directly (codes or codebook entries, sub-block multipliers, fp16 scales). Its block search uses local curvature and checks proposals on the
+empirical output error, including its tail. The result is an ordinary GGUF.
 
 <!-- END mathematical exposition. -->
 
@@ -140,7 +140,7 @@ tail of the real distribution, and the quality of a row is judged by the quantil
 
 The order of preference is lexicographic: a row without broken tokens beats one with, then lower $`J`$, then lower
 $`\kappa_2`$. Rows that are fine minimise $`\kappa_2`$ *subject to staying unbroken*; rows with broken tokens first descend
-on $`J`$. For a row with no token beyond $`t_r`$ the tail objective is flat ($`-\infty`$), and the exact full-Gram
+on $`J`$. For a row with no token beyond $`t_r`$ the tail objective is flat ($`-\infty`$), and the exact output-energy
 $`\kappa_2`$ is the objective that remains. There are no tuned constants in the objectives: the only thresholds are
 numerical floors (below).
 
@@ -198,7 +198,7 @@ integer code $`q`$:
 The search works on these integers directly (`optiq-fmt.h` unpacks a ggml block into this form and packs it back, bit
 exact), so every state it visits is a valid ggml block and nothing is re-quantized afterwards.
 
-**Exact line searches.** Let $`g = Ge + v`$ (kept up to date) and $`f(e) = e^{\top}Ge + 2v^{\top}e`$. A move changes $`e`$ by
+**Local line searches.** Let $`g = Ge + v`$ and $`f(e) = e^{\top}Ge + 2v^{\top}e`$. A move changes $`e`$ by
 $`s\,u`$ for a direction $`u`$ with a fixed support; along it $`f`$ is an exact quadratic
 
 ```math
@@ -214,15 +214,15 @@ valid range. Three kinds of directions, tried in this order:
 | 2 | multiplier $`\ell_j`$ or $`m_j`$ by an integer | $`d\,(q_i - o_q)`$ for $`\ell_j`$; $`-d_{\min}`$ for $`m_j`$ | sub-block | $`G_{jj}`$ ($`S \times S`$) |
 | 3 | $`d`$ or $`d_{\min}`$ to the best fp16 | $`(\ell_j - o_s)(q_i - o_q)`$ for $`d`$; $`-m_j`$ for $`d_{\min}`$ | super-block | $`G_{bb}`$ ($`256 \times 256`$) |
 
-Each tier takes the *best* candidate among all its candidates (a parallel arg-min over the row), and any accepted move
-returns the search to tier 1. A move is accepted only if it lowers $`f`$ by more than a tolerance
-$`\mathrm{tol} = 10^{-7}\sum_i \bigl(\lvert e_i (g_i - v_i)\rvert + 2\lvert v_i e_i\rvert\bigr) + 10^{-9}\sum_i G_{ii} x_i^2`$
-(a floor at the rounding noise of the output energy), so the descent terminates: the state space is finite and $`f`$
-strictly decreases. A pass descends until no supported move clears this tolerance, or its move limit is reached.
-Phase 2 makes at most eight passes; only rows accepted by the full objective continue to the next pass.
+Phase 2 runs one search for K, legacy, IQ and MXFP4 weights. If $`B`$ maps a row's weight error to the output tokens,
+the engine obtains the current gradient by applying its adjoint to the output error and adding the clipped dense pull
+when present. Each block proposes moves using its own curvature block of $`B^\top B/T_O`$. The full Gram is unnecessary.
+The grid formats keep their existing enumeration of codebook entries, valid sign moves and joint multiplier changes
+inside each sub-block. Both grid and scalar formats use the same super-block scale search and row-level acceptance.
 
-After a tier-1 move $`g`$ changes by $`\delta\, G_{i,:}`$ (one row of $`G`$); after a multiplier move by $`S`$ rows; after an
-fp16 move by 256 rows, or, with $`z = G_{:,b}\,u`$ kept per super-block, by one scaled vector.
+The engine batches promising blocks, then checks the actual output error of each touched row. After a rejected batch
+it retries a smaller share using the same proposals. An accepted batch refreshes the gradient and makes both tiers
+eligible again. Phase 2 returns the best state under the existing order of J followed by kappa2.
 
 **Moves on $`J`$.** For rows with broken tokens the tilted token weights $`w_{\pm,t} = e^{\,s_\pm z_t - K_\pm}/T_O`$ give,
 by the envelope theorem, the linearisation of $`J`$ along $`\delta D_t = c_t a_t^{\top}\delta e`$:
@@ -332,9 +332,9 @@ The full description, per-model notes and how to add an architecture are in [doc
 
 ## Engine implementation
 
-The descent uses one GPU block per row, with a register kernel for eligible rows, and evaluates the tiers without matrix-vector products.
+The descent proposes moves in parallel over the blocks of each row and recomputes the gradient with the adjoint of the output operator.
 Each worker thread has its own stream and cuBLAS handle, with stream-ordered memory; MoE groups are sharded over GPUs in two build passes and two search sweeps.
-Gram matrices are built in fp32 by cuBLAS, with shrinkage for slices reached by few tokens.
+The default path builds only local curvature blocks in fp32 with cuBLAS.
 The RAM budget offloads to file mappings, while transfers use pinned buffers and DMA.
 
 Details: [docs/engine.md](docs/engine.md), [memory and transfers](docs/engine.md#memory-and-transfers).
@@ -552,9 +552,9 @@ optiq-stage --model ... --layer 0 --out out --baseline plain|imat [--imatrix ima
 | `OPTIQ_J_STALL` | phase 1 stops when the count of broken rows has not reached a new minimum in this many iterations in a row (default 4, 0 never) |
 | `OPTIQ_J_EXACT` | the grid I-quants: every unit takes the candidate with the lowest exact bound of J over the real tokens among the three best of the model (a second pass over A per batch) instead of the best of the model |
 | `OPTIQ_SEQ_SEARCH` | phase 1 line search: evaluate probes individually instead of sharing a pass over A within each packet |
-| `OPTIQ_PROGRESS` | progress and ETA lines every 5 s (default on; 0: off). The MoE group shows the percent of each of its four phases (reference, starts, two search sweeps); a visit is one member over one output-row shard, not a neuron |
+| `OPTIQ_PROGRESS` | `silent` (default) shows summaries and progress bars, `full` adds engine progress and memory details, `verbose` adds per-slice diagnostics. Set with `--ol-progress` on `optiq-layer` or `--progress` on `optiq-stage`; `0` disables the bars. MoE and GDP show reference, starts, and both search sweeps. `med\|D\|/t` is the median of the per-row token peaks shown by `max\|D\|/t` |
 | `OPTIQ_COLOR` | log colors in the logo palette: by default only on a terminal (`NO_COLOR` or `TERM=dumb` turn them off); `always`/`1` forces them, `never`/`0` disables them |
-| `OPTIQ_SHRINK` | `always` shrinks $`G`$ of every slice, `never` (any other value) never does; default: only when $`T < n`$ |
+| `OPTIQ_SHRINK` | `always` enables Ledoit–Wolf shrinkage for every slice without taps, `never` disables it; default: only when $`T < n`$. VJP applies it to the proposal gradient and local curvature while checking the actual output error |
 
 **Memory and transfers**
 
@@ -593,13 +593,15 @@ optiq-stage --model ... --layer 0 --out out --baseline plain|imat [--imatrix ima
 |---|---|
 | `OPTIQ_ROWS` | debug: only the first rows of non-expert tensors |
 | `OPTIQ_J_ALLROWS` | MoE group: set, phase 1 searches every broken row of a member (the earlier path) instead of the rows with a violating token in the slice of the member |
-| `OPTIQ_MAXMOVES` | cap on moves per row in one descent pass |
-| `OPTIQ_VERBOSE` | per-slice and per-pass engine log |
+| `OPTIQ_SEQ_DESCENT` | select the legacy full-Gram descent for comparisons |
+| `OPTIQ_BD_ITERS` | maximum number of block-search iterations per slice (default 600) |
+| `OPTIQ_MAXMOVES` | stop a row after this many accepted block moves in the VJP search, or cap moves per pass in the sequential search |
+| `OPTIQ_VERBOSE` | legacy switch for verbose output when no progress mode is selected |
 | `OPTIQ_CHECK` | verify the output group against the engine's $`\kappa_2`$ |
 | `OPTIQ_PROFILE` | host-side phase times (capture, worker phases) |
 | `OPTIQ_PROF` | in-kernel `clock64` split of a move: tier 1, 2, 3, apply |
-| `OPTIQ_PLAIN_KERNEL` | use the plain descent kernel instead of the register kernel |
-| `OPTIQ_PLAIN_MODE` | plain descent kernel: 0 keeps g, e and the block sums in shared memory, 1 g and e, 2 g only; by default the first that fits the shared memory of the device (all three give the same rows) |
+| `OPTIQ_PLAIN_KERNEL` | with `OPTIQ_SEQ_DESCENT`, use the plain descent kernel instead of the register kernel |
+| `OPTIQ_PLAIN_MODE` | with `OPTIQ_SEQ_DESCENT`, select shared-memory placement in the plain kernel: 0 keeps g, e and the block sums, 1 keeps g and e, 2 keeps g only, 3 uses global memory |
 
 Residency of the activations, the batch of output rows and the shard layout follow from the free GPU memory at the time of the
 call; the log says which (`resident` or `double-buffered`, rows of D, input scans per evaluation, `pinned` or `cannot pin`).
@@ -714,7 +716,7 @@ llama-perplexity -m out.gguf        -f pansophia-heldout.txt -c 512 -ngl 99 --ch
 | path | contents |
 |---|---|
 | `ggml/`, `src/`, `common/`, `vendor/`, … | trimmed llama.cpp: ggml (core, CPU, CUDA), libllama, common, vendor; the tools `quantize`, `imatrix`, `perplexity`, `gguf-split`, `llama-bench`, `mtmd` (multimodal) and `server` (`llama-server`, with its chat UI in `ui/`) |
-| `tools/optiq/stage` | `optiq-engine.cu` (the GPU search), `optiq-fmt.h` / `optiq-iqgrid.h` (K, legacy and IQ block layouts), `optiq-stage.cpp` (per-stage driver, output groups, prefetch), `optiq-fmt-test` |
+| `tools/optiq/stage` | `engine/*.cu` (the GPU search, by topic: `run.cu` is one call, `descent.cu` the block descent, `grid.cu` the I-quant codebooks, `group.cu` output groups), `optiq-fmt.h` / `optiq-iqgrid.h` (K, legacy and IQ block layouts), `optiq-stage.cpp` (per-stage driver, output groups, prefetch), `optiq-fmt-test` |
 | `tools/optiq/layer` | `optiq-layer`: capture, stage order, carried stream, swap into the model |
 | `tools/optiq/recipe` | `recipe-yaml.h`: the YAML recipe, read by `llama-quantize` and `optiq-layer`; `gguf-to-recipe.py`: the recipe of an already quantized GGUF |
 | `recipes` | sample recipes (the stock `Q4_K_M` of two LFM models, the exact `UD-Q4_K_XL` of LFM2.5-8B-A1B) |

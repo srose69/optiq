@@ -20,4 +20,6 @@ static const optiq_arch optiq_arch_qwen3next = {
         { "attn_k", "attn_k_norm", optiq_norm_layout::key },
     },
     false, {}, { "attn_output", "ssm_out" }, { "ffn_down" }, { "ssm_conv1d", "ssm_a" },
+    false, false, {}, "",
+    { { "ffn_gate", "ffn_up", optiq_act::silu }, { "ffn_gate_exps", "ffn_up_exps", optiq_act::silu }, { "ffn_gate_shexp", "ffn_up_shexp", optiq_act::silu } },
 };
