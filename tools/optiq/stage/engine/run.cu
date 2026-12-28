@@ -381,13 +381,27 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
         }
         if (rho == 0) { dfree(dDiagonal); dDiagonal = nullptr; }
     }
+    const int fold_buckets = std::clamp(n, 256, 512);
+    const bool fold_sketch = folded_search && optiq_env_flag("OPTIQ_FOLD_SKETCH");
+    const bool gram_mode = folded_search && rho == 0 && size_t(n) * n * 4 <= budget / 6 && !fold_sketch;
+    const size_t folded_fixed = !folded_search ? 0 :
+        nel * 8 + size_t(n) * 4 + (gram_mode ? size_t(n) * n * 4 : size_t(fold_buckets) * n * 4);
+    const size_t grid_j_row = F.grid ? size_t(n >> F.sbs) * ((size_t(1) << F.sbs) * ((size_t(1) << F.sbs) + 1) / 2) * 4 : 0;
     // D retains every token so the existing global tail objective is unchanged.
-    // D covers all T tokens. The two tilted-weight buffers cover TC tokens.
-    // Derive row capacity from their combined cost; leave a quarter of the remaining
-    // budget for library workspaces and allocator granularity, not a fixed 256 MiB cap.
-    const size_t row_bytes = size_t(T) * 4 + size_t(TC) * 8 + (has_pair ? size_t(T) * 4 : 0);     // (the pair: the pre-activation of the sibling, while the factor is made)
-    const size_t available_output = budget > base_bytes ? (budget - base_bytes) / 4 * 3 : 0;
-    const size_t output_budget = folded_search ? std::min(available_output, size_t(256) << 20) : available_output;
+    // D covers all T tokens; account for the per-row Phase 1 (tilted weights, pull mask,
+    // grid sub-block Hessians, dEg) and Phase 2 (dEg/dGt, sketch proxy) buffers beside it,
+    // and reserve folded_fixed (anchor + full Gram or sketch) before sizing RC.
+    // Keep the 256 MiB cap only when A is resident; when A is streamed over PCIe, capping
+    // RC forces extra full host-to-device scans of A on every Phase 1 and reference pass.
+    const size_t phase1_row = size_t(TC + OQ_TAP_MAX) * 8 + size_t(n) * 4 +
+        (!grp && (has_delta || sl->S || sl->U) && !sl->pull_head ? size_t(T) : 0) +
+        (has_pair ? size_t(T) * 4 : 0) + grid_j_row;
+    const size_t phase2_row = size_t(n) * 8 + (folded_search && !gram_mode ? size_t(fold_buckets) * 4 : 0) +
+        (folded_search ? sizeof(double) : 0);
+    const size_t row_bytes = size_t(T) * 4 + std::max(phase1_row, phase2_row);
+    const size_t reserved = base_bytes + folded_fixed;
+    const size_t available_output = budget > reserved ? (budget - reserved) / 4 * 3 : 0;
+    const size_t output_budget = folded_search && !streamed ? std::min(available_output, size_t(256) << 20) : available_output;
     const int64_t RC = std::max<int64_t>(1, std::min<int64_t>(R, output_budget / row_bytes));
     DA(dD, size_t(RC) * T * 4);
     struct vjp_timing {
@@ -1534,7 +1548,7 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
         for (int64_t r = 0; r < R; ++r) act[r] = (int) r;
         CK(cudaMemcpy(drows, act.data(), size_t(R) * 4, cudaMemcpyHostToDevice));
         if (eval_vjp(act, true)) return -1;
-        const int buckets = std::clamp(n, 256, 512);
+        const int buckets = fold_buckets;
         float * dAnchor = nullptr, * dAnchorGrad = nullptr, * dSketch = nullptr, * dProxy = nullptr, * dProxyDiag = nullptr;
         double * dProxyValue = nullptr;
         std::vector<double> proxy_value;
@@ -1542,7 +1556,6 @@ static int engine_run_once(const optiq_slice * sl, void * blocks, optiq_report *
         // The model of a batch of moves is the exact quadratic of the objective, f(e + d) - f(e) = 2 d'g + d'Gd, with the Gram matrix G of the inputs (n x n, made once in a
         // pass over the tokens) wherever it fits the workspace: a batch costs a product with G, R n^2, and not the R n T of a pass over the tokens, and the model is not a
         // random sketch of rank 512 (which loses the directions of a wide row). Without the room, or with the shrinkage of a short sample, the sketch.
-        const bool gram_mode = folded_search && rho == 0 && size_t(n) * n * 4 <= budget / 6 && !optiq_env_flag("OPTIQ_FOLD_SKETCH");
         if (!folded_search) optiq_env_ignored("OPTIQ_FOLD_SKETCH", "this slice is not searched in the folded form");
         float * dGfull = nullptr;
         if (folded_search) {
