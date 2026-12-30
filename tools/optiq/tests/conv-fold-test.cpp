@@ -11,6 +11,9 @@
 #include <vector>
 
 static void check(bool ok) { if (!ok) throw std::runtime_error("conv fold check failed"); }
+#ifdef _WIN32
+#undef near
+#endif
 static bool near(double a, double b, double tol = 1e-5) { return std::fabs(a - b) <= tol * std::max(1.0, std::max(std::fabs(a), std::fabs(b))); }
 
 // the forward of the writer, the model of the fold: y_t = (x_t + sum_k h_k x_{t-k}) / sqrt(K + 1), zero state before

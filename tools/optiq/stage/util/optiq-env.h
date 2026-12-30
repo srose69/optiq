@@ -23,6 +23,20 @@
 #include <set>
 #include <string>
 
+#ifdef _WIN32
+// Note: on Windows _putenv_s(name, "") removes the variable rather than setting an empty value
+// (unlike POSIX setenv(name, "", 1)). OptiQ readers treat unset and empty identically (s && *s).
+inline int setenv(const char * name, const char * value, int overwrite) {
+    if (!name || !*name || std::strchr(name, '=') != nullptr) { errno = EINVAL; return -1; }
+    if (!overwrite && std::getenv(name) != nullptr) return 0;
+    return _putenv_s(name, value ? value : "") == 0 ? 0 : -1;
+}
+inline int unsetenv(const char * name) {
+    if (!name || !*name || std::strchr(name, '=') != nullptr) { errno = EINVAL; return -1; }
+    return _putenv_s(name, "") == 0 ? 0 : -1;
+}
+#endif
+
 namespace optiq_env_detail {
 inline bool first_time(const char * name, const char * what) {
     static std::mutex mu;

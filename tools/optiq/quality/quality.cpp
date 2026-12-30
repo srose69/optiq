@@ -42,7 +42,9 @@
 #include <filesystem>
 #include <functional>
 #include <numeric>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 #include <random>
 #include <sstream>
 #include <string>

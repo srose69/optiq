@@ -33,7 +33,7 @@ Routers are searched in their own stages before expert inputs are captured.
 > and every quantized model is compared with it at every position of the answer, with no teacher forcing. For perplexity and KL divergence use `llama-perplexity` as it is.
 
 The tree is a trimmed llama.cpp (upstream commit `8e821c7`, CPU and CUDA backends only) plus the OptiQ tools in
-`tools/optiq`. The engine only needs a weight matrix, the inputs of its matmul and, for MoE, the routing; what is specific
+`tools/optiq`. It builds and runs natively on Linux and Windows (MSVC + CUDA); see [Build and usage](#build-and-usage). The engine only needs a weight matrix, the inputs of its matmul and, for MoE, the routing; what is specific
 to a model family (its stages, the nodes of its graph, the layer cut) is a small per-architecture entry, see
 [Architectures](#architectures).
 
@@ -543,6 +543,29 @@ Binaries land in `build/bin`: `llama-quantize`, `llama-imatrix`, `llama-perplexi
 downloaded at the build, and without it the server has the API only). Models are passed as files
 (`-hf` downloads are disabled).
 
+### Windows
+
+Native Windows builds are supported with Visual Studio 2022 (MSVC) and the CUDA Toolkit (verified with VS 2022 and CUDA 13.3):
+
+```powershell
+cmake -B build -G "Visual Studio 17 2022" -A x64 `
+  -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native `
+  -DLLAMA_OPTIQ_TESTS=ON -DLLAMA_CURL=OFF
+cmake --build build --config Release -j --target llama-quantize llama-imatrix llama-perplexity optiq-layer optiq-stage optiq-quality optiq-tests
+ctest --test-dir build -C Release --output-on-failure
+```
+
+Binaries land in `build\bin\Release\`. When spilling large activation buffers to disk, set `OPTIQ_OFFLOAD_DIR` to a drive with ample free space (by default OptiQ falls back to `TEMP`, which on Windows usually points to `C:`). Non-ASCII paths work on Windows 10 1903+: the tools embed `llama.cpp`'s UTF-8 manifest (`activeCodePage`). On older Windows keep paths ASCII.
+
+Known differences from Linux on Windows:
+- **RAM and residency accounting are slightly more conservative:** `process_rss()` uses `WorkingSetSize` (which includes DLL and CUDA pages, unlike Linux `RssAnon + RssShmem`), and `nonresident_bytes()` uses `QueryWorkingSetEx.Valid` (working-set membership rather than physical RAM residency, so standby pages count as nonresident).
+- **`trim_tail`:** `VirtualAlloc` RAM blocks (`>= 64 KiB`) decommit unused tail pages in place via `VirtualFree(..., MEM_DECOMMIT)`; file-backed mappings and `< 64 KiB` heap blocks leave their tail intact until destruction (so `legacy_q_backing` keeps its full allocation while the block is alive).
+- **Random sequence order across OSes:** `std::mt19937_64` is identical, but `std::shuffle` (`tools/optiq/layer/samples.cpp`) and `std::normal_distribution` (`tools/optiq/layer-sens/layer-sens.cpp`) differ between libstdc++ and MSVC STL. Full `optiq-layer` runs with random vocabulary sequences therefore draw different permutations under the same `--seed` on Windows vs Linux (producing normal sampling-variance differences in `.q` rows), whereas `optiq-stage` on the same captured activation dumps is bit-identical.
+- **Commit limit:** the RAM budget reads free physical memory (`ullAvailPhys`), not the commit limit. When Windows refuses to commit a buffer the budget admitted (`VirtualAlloc(MEM_COMMIT)` fails), the buffer goes to a scratch file in `OPTIQ_OFFLOAD_DIR`, as a buffer over the budget does; a looped run that refuses offload stops with the size it was refused.
+- **`--ol-out` must be on NTFS (or another file system with hard links):** when coadaptation accepts new weights, it keeps the old rows as hard links in a staging directory under `--ol-out` before it publishes the new ones. exFAT and FAT32 have no hard links, so a run with `--ol-out` there stops at that step, after the layers were quantized.
+- **Huge pages and glibc tuning:** `OPTIQ_HUGEPAGES` and `OPTIQ_MALLOC_TUNE` (`mallopt`/`malloc_trim`) are Linux-only.
+- **Empty environment values:** Win32 `setenv(name, "", 1)` unsets the variable via `_putenv_s`; OptiQ knobs treat empty and unset identically.
+
 ### Step by step
 
 The whole way from nothing to a GGUF that is measured against the stock one. The example is LFM2.5-350M-Base (a small
@@ -724,8 +747,8 @@ formats, `OPTIQ_GROUP_TAIL_SWEEPS` without a reference) says that it has no effe
 | `OPTIQ_RAM_CEILING_MB` | ceiling of the resident memory of the process (default 80% of the memory the machine reports) |
 | `OPTIQ_RAM_WAIT_S` | how long a reservation waits for memory before it goes on (default 120) |
 | `OPTIQ_RAM_ABORT_S` | stop the run when the available memory has been below a quarter of the reserve for this long (default 30; 0: never) |
-| `OPTIQ_MALLOC_TUNE` | `0` leaves the glibc allocator as it is (default: fixed `mmap` threshold, few arenas, trim after every stage) |
-| `OPTIQ_OFFLOAD_DIR` | where the scratch files go (default: the temporary directory); needs the space of what does not fit the budget |
+| `OPTIQ_MALLOC_TUNE` | Linux only: `0` leaves the glibc allocator as it is (default: fixed `mmap` threshold, few arenas, trim after every stage) |
+| `OPTIQ_OFFLOAD_DIR` | where the scratch files go (default: the temporary directory; on Windows `TEMP`, usually on `C:`); needs the space of what does not fit the budget |
 | `OPTIQ_COPY_THREADS` | CPU copy workers (default: up to 8 from the CPU affinity; 0: serial copies) |
 | `OPTIQ_TILE_MB` | size of one of the two activation tiles (default 32 MiB) |
 | `OPTIQ_VRAM_MB` | cap on the engine workspace of one call (also limited by the free memory less 512 MiB) |
@@ -736,7 +759,7 @@ formats, `OPTIQ_GROUP_TAIL_SWEEPS` without a reference) says that it has no effe
 | `OPTIQ_TF32` | set to `1` to enable TF32 for the engine's FP32 GEMMs on supported GPUs. This can change the searched rows |
 | `OPTIQ_STREAM` | `1` forces tiled activation transfers, `0` the resident path; unset: automatic. Any value, `0` too, also turns the folded search off (it needs the resident path chosen by the engine) |
 | `OPTIQ_NO_PIN` | do not register big activation matrices with the driver (staging copy instead) |
-| `OPTIQ_HUGEPAGES` | 2 MiB pages for the big RAM blocks (off by default: with the memory full of page cache every fault compacts it and the capture slows down) |
+| `OPTIQ_HUGEPAGES` | Linux only: 2 MiB pages for the big RAM blocks (off by default: with the memory full of page cache every fault compacts it and the capture slows down) |
 
 **Other tools**
 
@@ -783,7 +806,7 @@ Regression tests are built on request. CUDA tests need a visible GPU; CPU-only b
 ```bash
 cmake -S . -B build -DLLAMA_OPTIQ_TESTS=ON
 cmake --build build -j --target optiq-tests
-ctest --test-dir build -R '^optiq-' --output-on-failure
+ctest --test-dir build -R '^optiq-' --output-on-failure    # add -C Release with Visual Studio
 ```
 
 Tests cover decoded formats, CPU-reference energies and tails, vanilla J bounds, masked ray pull, MoE/BOS handling,

@@ -21,6 +21,8 @@ See the repository LICENSING.md for mathematical and third-party material.
 - `src/llama-model.cpp`, `src/llama-model.h`: the cache slots of a looped model (`layer_of_weights`,
   `n_layers_with_weights`) belong to the device of the layer whose weights they use; without it Flash Attention is
   switched off and the whole model lands on the first device.
+- `src/llama-hparams.h`, `src/llama-model.h`: `LLAMA_API` on the internal `llama_hparams` / `llama_model` accessors
+  called by `optiq-layer` and `llama-layer-sweep`, so those tools link against shared `llama.dll` on Windows (`BUILD_SHARED_LIBS=ON`).
 - `src/llama-graph.cpp`: `set_input` skips inputs that the cut graph does not allocate; `build_lora_mm` and
   `build_lora_mm_id` pad the activation with zeros when the weight is wider (rows padded to whole quantization blocks).
 - `ggml/src/ggml-backend.cpp`: `ggml_backend_tensor_set` on an unallocated tensor is a no-op instead of an assert; an

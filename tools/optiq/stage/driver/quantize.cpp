@@ -4,6 +4,9 @@
 
 // The starts of the search made by ggml, the ternary start, and where the finished rows go.
 #include "internal.h"
+#ifdef _WIN32
+#include <io.h>
+#endif
 
 void emit(sink & k, const std::string & name, optiq_buffer<uint8_t> && q) {
     if (!k.dir.empty()) write_file(k.dir + "/" + name + ".q", q.data(), q.size());
@@ -95,6 +98,22 @@ void dequant(const uint8_t * q, int64_t nrow, int64_t n, optiq_buffer<float> & o
 
 void write_file(const std::string & path, const void * p, size_t n) {
     const std::string temporary = path + ".tmp";
+#ifdef _WIN32
+    const auto dst_path = std::filesystem::u8path(path);
+    const auto tmp_path = std::filesystem::u8path(temporary);
+    FILE * f = _wfopen(tmp_path.c_str(), L"wb");
+    if (!f) throw std::system_error(errno, std::generic_category(), temporary);
+    try {
+        if (fwrite(p, 1, n, f) != n || fflush(f) || _commit(_fileno(f)))
+            throw std::system_error(errno ? errno : EIO, std::generic_category(), temporary);
+        const int rc = fclose(f); f = nullptr;
+        if (rc) throw std::system_error(errno, std::generic_category(), temporary);
+        std::filesystem::rename(tmp_path, dst_path);
+    } catch (...) {
+        if (f) fclose(f);
+        std::error_code ec; std::filesystem::remove(tmp_path, ec); throw;
+    }
+#else
     FILE * f = fopen(temporary.c_str(), "wb");
     if (!f) throw std::system_error(errno, std::generic_category(), temporary);
     try {
@@ -107,4 +126,5 @@ void write_file(const std::string & path, const void * p, size_t n) {
         if (f) fclose(f);
         std::error_code ec; std::filesystem::remove(temporary, ec); throw;
     }
+#endif
 }

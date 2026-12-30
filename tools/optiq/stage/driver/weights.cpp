@@ -7,6 +7,30 @@
 
 // pread of a whole range on all threads
 bool read_par(const std::string & path, size_t off, void * dst, size_t n) {
+#ifdef _WIN32
+    const auto wpath = std::filesystem::u8path(path);
+    if (n == 0) {
+        FILE * probe = _wfopen(wpath.c_str(), L"rb");
+        if (!probe) return false;
+        fclose(probe);
+        return true;
+    }
+    std::atomic<bool> ok{true};
+    par_for((int64_t) n, [&](int64_t b, int64_t e) {
+        FILE * f = _wfopen(wpath.c_str(), L"rb");
+        if (!f) { ok = false; return; }
+        if (_fseeki64(f, (int64_t) (off + (size_t) b), SEEK_SET) != 0) { fclose(f); ok = false; return; }
+        size_t done = 0;
+        const size_t want = (size_t) (e - b);
+        while (done < want) {
+            const size_t r = fread((char *) dst + b + done, 1, want - done, f);
+            if (r == 0) { ok = false; break; }
+            done += r;
+        }
+        fclose(f);
+    }, 1 << 22);
+    return ok;
+#else
     FILE * probe = fopen(path.c_str(), "rb");
     if (!probe) return false;
     const int fd = fileno(probe);
@@ -21,6 +45,7 @@ bool read_par(const std::string & path, size_t off, void * dst, size_t n) {
     }, 1 << 22);
     fclose(probe);
     return ok;
+#endif
 }
 
 // Where every tensor of the weight files is: the file, the offset of its bytes, its type and shape. The headers of the files

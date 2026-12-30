@@ -596,6 +596,7 @@ int run_group_stage(const std::string & L, const optiq_stage & st, const std::ve
     std::vector<member_moments> moments(D.exit_drift ? 0 : M);
     uint8_t * const all_q_ptr = all_q.data();
     uint8_t * const sh_ptr = sh.data();
+    enum member_pass { pass_vanilla, pass_signal, pass_pull, pass_adjoint, pass_starts, pass_output, pass_search };
     auto shard = [&](int64_t si) {
         const int device = shard_devices[si];
         const int64_t r0 = bound[si], r1 = bound[si + 1], Rs = r1 - r0;
@@ -651,7 +652,6 @@ int run_group_stage(const std::string & L, const optiq_stage & st, const std::ve
         auto member_bytes_v = [&](int64_t m) -> size_t {
             return shard_bytes(m) + (folded ? 0 : m < E ? counts_v[m] * (size_t) nm(m) * in_v : (has_sh && !ds->Xb.empty()) ? 0 : (size_t) TA * nm(m) * sizeof(float));
         };
-        enum member_pass { pass_vanilla, pass_signal, pass_pull, pass_adjoint, pass_starts, pass_output, pass_search };
         auto make_memb = [&](int64_t m, member_pass kind) {
             const bool vanilla = kind == pass_vanilla;
             const int n = nm(m);
@@ -876,11 +876,20 @@ int run_group_stage(const std::string & L, const optiq_stage & st, const std::ve
                     optiq_mem::gate g(vanilla ? member_bytes_v(issued) : member_bytes(issued), "MoE member", ahead.empty());
                     if (!g.ok()) break;               // not enough memory for one more ahead: the device gets on with what it has
                     const int64_t m = issued++;
+#ifdef _WIN32
+                    auto gp = std::make_shared<optiq_mem::gate>(std::move(g));
+                    ahead.push_back(std::async(std::launch::async, [&make_memb, m, kind, gp]() mutable {
+                        memb mb = make_memb(m, kind);
+                        mb.hold = std::move(*gp);
+                        return mb;
+                    }));
+#else
                     ahead.push_back(std::async(std::launch::async, [&make_memb, m, kind, g = std::move(g)]() mutable {
                         memb mb = make_memb(m, kind);
                         mb.hold = std::move(g);
                         return mb;
                     }));
+#endif
                 }
             };
             fill();
@@ -962,6 +971,15 @@ int run_group_stage(const std::string & L, const optiq_stage & st, const std::ve
                     optiq_mem::gate g(member_bytes(sweep_issued), "MoE member", sweep_ahead.empty());
                     if (!g.ok()) break;
                     const int64_t m = sweep_issued--;
+#ifdef _WIN32
+                    auto gp = std::make_shared<optiq_mem::gate>(std::move(g));
+                    sweep_ahead.push_back(std::async(std::launch::async, [&make_memb, &state_dots, &current_at, &ref_ok, &Rs, repair, m, gp]() mutable {
+                        memb mb = make_memb(m, pass_search);
+                        if (ref_ok && !repair && mb.T) { mb.dot.resize(Rs); state_dots(m, current_at(m), mb.x, mb.dot.data()); }
+                        mb.hold = std::move(*gp);
+                        return mb;
+                    }));
+#else
                     sweep_ahead.push_back(std::async(std::launch::async, [&make_memb, &state_dots, &current_at, &ref_ok, &Rs, repair, m, g = std::move(g)]() mutable {
                         memb mb = make_memb(m, pass_search);
                         // with the pull: the share of the member's start in sum_t D P~ (its state changes only in its own turn, after this)
@@ -969,6 +987,7 @@ int run_group_stage(const std::string & L, const optiq_stage & st, const std::ve
                         mb.hold = std::move(g);
                         return mb;
                     }));
+#endif
                 }
             };
             sweep_fill();

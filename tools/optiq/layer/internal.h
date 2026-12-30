@@ -48,7 +48,12 @@
 #include <exception>
 #include <cerrno>
 #include <system_error>
+#ifdef _WIN32
+#include <io.h>
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 using optiq_streams = std::vector<optiq_buffer<float>>;
 // The bf16 distance from the vanilla stream, contiguous in sequence order.
@@ -387,10 +392,17 @@ class coadapt_trial {
     bool committed = false;
 
     static void write_rows(const std::filesystem::path & path, const optiq_buffer<uint8_t> & rows) {
+#ifdef _WIN32
+        FILE * f = _wfopen(path.c_str(), L"wb");
+        if (!f) throw std::system_error(errno, std::generic_category(), path.string());
+        const bool ok = fwrite(rows.data(), 1, rows.size(), f) == rows.size() &&
+                        fflush(f) == 0 && _commit(_fileno(f)) == 0;
+#else
         FILE * f = fopen(path.c_str(), "wb");
         if (!f) throw std::system_error(errno, std::generic_category(), path.string());
         const bool ok = fwrite(rows.data(), 1, rows.size(), f) == rows.size() &&
                         fflush(f) == 0 && fsync(fileno(f)) == 0;
+#endif
         const int rc = fclose(f);
         if (!ok || rc) throw std::system_error(errno ? errno : EIO, std::generic_category(), path.string());
     }
@@ -417,10 +429,24 @@ public:
     void commit(const std::string & out) {
         // Same filesystem as the destination; backups are hard links, not
         // copies of the old quantized payload. Prepare everything before publish.
+#ifdef _WIN32
+        static std::atomic<uint64_t> seq{0};
+        const int pid = _getpid();
+        std::filesystem::path created;
+        for (int attempt = 0; attempt < 1024; ++attempt) {
+            const auto candidate = std::filesystem::path(out) / (".coadapt-" + std::to_string(pid) + "-" + std::to_string(seq.fetch_add(1, std::memory_order_relaxed)));
+            std::error_code ec;
+            if (std::filesystem::create_directory(candidate, ec)) { created = candidate; break; }
+            if (ec) throw std::system_error(ec, candidate.string());
+        }
+        if (created.empty()) throw std::runtime_error("create coadaptation staging directory failed");
+        dir = std::move(created);
+#else
         auto pattern = (std::filesystem::path(out) / ".coadapt-XXXXXX").string();
         if (!mkdtemp(pattern.data())) throw std::system_error(errno, std::generic_category(), pattern);
         try { dir = pattern; }
         catch (...) { rmdir(pattern.c_str()); throw; }
+#endif
         for (size_t i = 0; i < entries.size(); ++i) {
             auto & e = entries[i];
             e.staged = dir / (std::to_string(i) + ".new");

@@ -410,10 +410,12 @@ __global__ void k_grid_joint(const float * X, int n, oq_fmt F, const float * G, 
             }
             if (threadIdx.x == 0) { ls[j] = (uint8_t) s_bls; ++s_acc; }
             __syncthreads();
-            if constexpr (!Local) for (int l = threadIdx.x; l < n; l += NT) {
-                float acc = 0;
-                for (int k = 0; k < SB; ++k) acc += s_del[k] * gram(b0 + k, l);
-                g[l] += acc;
+            if constexpr (!Local) {
+                for (int l = threadIdx.x; l < n; l += NT) {
+                    float acc = 0;
+                    for (int k = 0; k < SB; ++k) acc += s_del[k] * gram(b0 + k, l);
+                    g[l] += acc;
+                }
             }
         }
         __syncthreads();

@@ -44,6 +44,9 @@
 #include "llama-model.h"
 #include "ggml.h"
 #include "ggml-backend.h"
+#ifdef _WIN32
+#include "../stage/util/optiq-env.h"
+#endif
 
 #include <algorithm>
 #include <atomic>

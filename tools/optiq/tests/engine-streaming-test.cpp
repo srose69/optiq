@@ -20,6 +20,9 @@
 #include <vector>
 
 static void check(bool ok, const char * message) { if (!ok) throw std::runtime_error(message); }
+#ifdef _WIN32
+#undef near
+#endif
 static bool near(double a, double b, double rel = 2e-4, double abs = 2e-7) {
     return std::fabs(a - b) <= abs + rel * std::max(std::fabs(a), std::fabs(b));
 }
@@ -637,8 +640,10 @@ static void concurrent_test(std::mt19937 & rng, int n = 256, int R = 8, int T = 
         check(optiq_engine_run(&sl, out.data(), &rep) == 0, "group optimization failed");
         optiq_engine_release();
     };
-    std::vector<uint8_t> whole, part[W];
-    optiq_report rw{}, rp[W]{};
+    std::vector<uint8_t> whole;
+    std::vector<std::vector<uint8_t>> part(W);
+    optiq_report rw{};
+    std::vector<optiq_report> rp(W);
     auto clock = [] { return std::chrono::steady_clock::now(); };
     auto secs = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) { return std::chrono::duration<double>(b - a).count(); };
     const auto t0 = clock();

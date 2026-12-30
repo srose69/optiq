@@ -12,6 +12,9 @@
 #include <stdexcept>
 
 static void check(bool ok, const char * why) { if (!ok) throw std::runtime_error(why); }
+#ifdef _WIN32
+#undef near
+#endif
 static bool near(double a, double b, double rel, double abs = 0) { return std::fabs(a - b) <= abs + rel * std::max(std::fabs(a), std::fabs(b)); }
 
 static uint16_t to_bf16(float v) { uint32_t bits; std::memcpy(&bits, &v, sizeof(bits)); return uint16_t(bits >> 16); }
@@ -257,7 +260,7 @@ int main() {
         std::memset(half->data, 0, ggml_nbytes(half));
         file = gguf_init_empty(); gguf_set_val_str(file, "general.architecture", "granitemoe");
         gguf_add_tensor(file, router); gguf_add_tensor(file, half); gguf_add_tensor(file, norm);
-        check(gguf_write_to_file(file, path.c_str(), false), "fixture write failed");
+        check(gguf_write_to_file(file, path.string().c_str(), false), "fixture write failed");
         g_models = { path.string() };
         optiq_set_arch(optiq_arch_find("granitemoe"));
         optiq_set_recipe({ { "blk.0.ffn_gate_inp.weight", GGML_TYPE_F32 }, { "blk.1.ffn_gate_inp.weight", GGML_TYPE_F32 } }, {}, GGML_TYPE_Q4_K);   // the routers of a recipe with method fit

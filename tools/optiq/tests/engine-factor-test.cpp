@@ -4,6 +4,9 @@
 
 #include "../stage/optiq-engine.h"
 #include "../stage/format/optiq-fmt.h"
+#ifdef _WIN32
+#include "../stage/util/optiq-env.h"
+#endif
 #include "ggml.h"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

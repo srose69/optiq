@@ -422,7 +422,7 @@ struct llama_hparams {
     std::array<uint32_t, LLAMA_MAX_PLE_HEADS>  ple_head_offsets;
     std::array<uint32_t, LLAMA_MAX_PLE_HEADS>  ple_head_vocab_sizes;
 
-    bool is_ple(uint32_t il) const;
+    LLAMA_API bool is_ple(uint32_t il) const;
 
     // PLE conv history rows: (kernel - 1) * ngram_size; 0 without a PLE module
     uint32_t ple_conv_state() const;
@@ -502,15 +502,15 @@ struct llama_hparams {
     // whether or not the given layer is recurrent (for hybrid models)
     bool is_recr(uint32_t il) const;
 
-    uint32_t n_head(uint32_t il = 0) const;
+    LLAMA_API uint32_t n_head(uint32_t il = 0) const;
 
-    uint32_t n_head_kv(uint32_t il = 0) const;
+    LLAMA_API uint32_t n_head_kv(uint32_t il = 0) const;
 
     uint32_t n_ff(uint32_t il = 0) const;
 
     uint32_t n_ff_exp(uint32_t il = 0) const;
 
-    uint32_t n_expert_used(uint32_t il = 0) const;
+    LLAMA_API uint32_t n_expert_used(uint32_t il = 0) const;
 
     // return the maximum n_expert_used across all layers
     uint32_t n_expert_used_max() const;
@@ -533,7 +533,7 @@ struct llama_hparams {
 
     // dimension of key/value embeddings for each head (per layer)
     uint32_t n_embd_head_k(uint32_t il = 0) const;
-    uint32_t n_embd_head_v(uint32_t il = 0) const;
+    LLAMA_API uint32_t n_embd_head_v(uint32_t il = 0) const;
 
     // dimension of key embeddings across all k-v heads
     uint32_t n_embd_k_gqa(uint32_t il = 0) const;
@@ -566,7 +566,7 @@ struct llama_hparams {
 
     bool has_kv(uint32_t il) const;
 
-    uint32_t kv_source(uint32_t il) const;
+    LLAMA_API uint32_t kv_source(uint32_t il) const;
 
     bool has_rope(uint32_t il) const;
 

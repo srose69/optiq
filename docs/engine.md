@@ -48,8 +48,10 @@ call), `group.cu` (output groups), `memory.cu` (device pool, cuBLAS), the kernel
 
 - **Budget.** The RAM budget `OPTIQ_RAM_MB` covers stage dumps, carried streams and pinned staging for the lifetime of
   its cached buffers. It defaults to 75% of the memory available at startup, subject to cgroup headroom. Eligible
-  buffers that cannot fit use unlinked scratch mappings in `OPTIQ_OFFLOAD_DIR`. File space is reserved up front.
-  Large freed blocks can be pooled and their full payload pages discarded with `MADV_DONTNEED`.
+  buffers that cannot fit use unlinked scratch mappings in `OPTIQ_OFFLOAD_DIR` (`mkstemp` + `unlink` + `mmap` on Linux;
+  `CreateFileW(FILE_FLAG_DELETE_ON_CLOSE)` + `MapViewOfFile` on Windows). File space is reserved up front.
+  Large freed blocks can be pooled and their full payload pages discarded (`MADV_DONTNEED` on Linux; `VirtualFree(..., MEM_DECOMMIT)`
+  for `>= 64 KiB` `VirtualAlloc` blocks on Windows, where `trim_tail` decommits unused tail pages in place and is a no-op on file-backed and sub-64 KiB blocks).
 - **Layer weights.** By default, layer weights stay on the host until the current graph needs them on a GPU. The cut
   also limits which layers allocate KV and recurrent state. Set `OPTIQ_RESIDENT=0` to use the usual llama placement.
 - **Reserve.** When the memory that is really available falls below a
@@ -57,14 +59,15 @@ call), `group.cu` (output groups), `memory.cu` (device pool, cuBLAS), the kernel
   libraries of the process and everything stops, and a hypervisor or a container kills what exceeds its limit, so the reserve is
   never handed out, and the process as a whole stays under a ceiling (`OPTIQ_RAM_CEILING_MB`, default 80% of the memory the
   machine reports: a container shows no limit of the hypervisor above it, which can kill the machine at a footprint that the
-  system calls available): a buffer that would use the reserve or the ceiling goes to a file, the input rows of an expert and the members of the MoE group are
+  system calls available; on Windows, RSS uses `WorkingSetSize` and page residency uses `QueryWorkingSetEx.Valid`, both conservative
+  relative to Linux `RssAnon + RssShmem` and `mincore`): a buffer that would use the reserve or the ceiling goes to a file, the input rows of an expert and the members of the MoE group are
   taken under a reservation (`OPTIQ_RAM_WAIT_S`, default 120, after which a waiting one goes on and says so; what is only
   prepared ahead is not taken when it does not fit), and a monitor thread gives the pool and the heap back whenever the
   available memory is below the reserve. If it stays below a quarter of the reserve for `OPTIQ_RAM_ABORT_S` seconds (default 30;
   0 turns it off) the run stops itself at the next batch, expert or member and says how to continue (`--ol-from` and
   `--ol-load-rows`): the rows of the finished layers are on disk, and a stop of the run costs one layer, a kill of the machine
   costs the run.
-- **Allocator.** glibc keeps what a thread freed in the arena of that thread, and with a thread per member and blocks of
+- **Allocator (Linux / glibc).** glibc keeps what a thread freed in the arena of that thread, and with a thread per member and blocks of
   1-32 MiB the process grew by gigabytes per layer. A block of 1 MiB or more gets its own mapping (the threshold is fixed:
   glibc raises it to 32 MiB by itself), the arenas are few, and the heap is trimmed at the end of every stage
   (`OPTIQ_MALLOC_TUNE=0` leaves glibc as it is). The log has a `memory:` line at the start of every stage and layer: resident

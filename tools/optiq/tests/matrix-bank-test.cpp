@@ -44,7 +44,7 @@ int main() {
         file = gguf_init_empty(); gguf_set_val_str(file, "general.architecture", "deepseek41");
         gguf_add_tensor(file, batched); gguf_add_tensor(file, dot); gguf_add_tensor(file, dense);
         gguf_add_tensor(file, routed); gguf_add_tensor(file, shared);
-        check(gguf_write_to_file(file, path.c_str(), false), "fixture write failed");
+        check(gguf_write_to_file(file, path.string().c_str(), false), "fixture write failed");
         g_models = {path.string()}; optiq_set_arch(optiq_arch_find("deepseek41"));
         setenv("OPTIQ_STREAM", "1", 1); setenv("OPTIQ_TILE_MB", "1", 1); setenv("OPTIQ_SHRINK", "never", 1);
         for (bool direct : {false, true}) {

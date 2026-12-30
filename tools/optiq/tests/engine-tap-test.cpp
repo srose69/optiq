@@ -4,6 +4,9 @@
 
 #include "../stage/optiq-engine.h"
 #include "../stage/format/optiq-fmt.h"
+#ifdef _WIN32
+#include "../stage/util/optiq-env.h"
+#endif
 #include "ggml.h"
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -20,6 +23,9 @@
 // alone and for a member of an output group; and how far the cheaper Gram models of the descent are from the exact one on inputs that follow each other.
 
 static void check(bool ok, const char * message) { if (!ok) throw std::runtime_error(message); }
+#ifdef _WIN32
+#undef near
+#endif
 static bool near(double a, double b, double rel = 5e-4, double abs = 1e-9) { return std::fabs(a - b) <= abs + rel * std::max(std::fabs(a), std::fabs(b)); }
 
 static std::vector<uint8_t> quantize(const std::vector<float> & x, int R, int n, ggml_type qt) {

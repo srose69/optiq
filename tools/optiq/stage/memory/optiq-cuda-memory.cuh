@@ -150,6 +150,7 @@ public:
             }
             // and what the process has mapped there: a hole, a file or a mapping that is not read-write private fails the call
             size_t maps = 0, mapped = 0, files = 0, odd = 0;
+#ifndef _WIN32
             if (FILE * f = fopen("/proc/self/maps", "r")) {
                 char line[512];
                 while (fgets(line, sizeof line, f)) {
@@ -161,6 +162,7 @@ public:
                 }
                 fclose(f);
             }
+#endif
             fprintf(stderr, "optiq-engine: cannot pin %zu MiB of activations (%s); staging through pinned slots "
                             "[at %p, page offset %zu, %zu registered ranges overlap, first %p of %zu MiB; mapped %zu of %zu MiB in %zu mappings, "
                             "%zu file-backed, %zu not rw-p]\n",

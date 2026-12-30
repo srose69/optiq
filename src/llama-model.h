@@ -1054,7 +1054,7 @@ struct llama_model {
     virtual int layer_of_weights(int il) const { return il; }
     virtual int n_layers_with_weights() const { return (int) hparams.n_layer_all; }
 
-    ggml_backend_dev_t dev_layer(int il) const;
+    LLAMA_API ggml_backend_dev_t dev_layer(int il) const;
     ggml_backend_dev_t dev_output() const;
 
     ggml_backend_buffer_type_t select_buft(int il) const;
@@ -1199,4 +1199,4 @@ const char * llm_type_name(llm_type type);
 
 // For internal test use
 // TODO: remove
-const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model);
+LLAMA_API const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model);

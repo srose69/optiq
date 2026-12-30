@@ -46,7 +46,9 @@
 #include <system_error>
 #include <thread>
 #include <type_traits>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 #include <utility>
 #include <vector>
 

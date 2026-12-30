@@ -29,12 +29,26 @@
 #include <thread>
 #include <type_traits>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef PSAPI_VERSION
+#define PSAPI_VERSION 2
+#endif
+#include <windows.h>
+#include <psapi.h>
+#else
 #include <fcntl.h>
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 #include "optiq-copy.h"
 #include "../util/optiq-env.h"
 
@@ -65,6 +79,9 @@ inline unsigned long long read_ull(const char * path) {       // "max" or an unr
 // The room left under the memory limit of the cgroup (a container is killed at its own limit, whatever the machine has),
 // counting its page cache as reclaimable. SIZE_MAX without a limit.
 inline size_t cgroup_headroom() {
+#ifdef _WIN32
+    return SIZE_MAX;
+#else
     unsigned long long limit = read_ull("/sys/fs/cgroup/memory.max"), cur = read_ull("/sys/fs/cgroup/memory.current");
     const char * stat = "/sys/fs/cgroup/memory.stat";
     const char * file_key = "file ";
@@ -78,6 +95,7 @@ inline size_t cgroup_headroom() {
     const unsigned long long cache = (unsigned long long) read_kb(stat, file_key);    // memory.stat counts bytes, not kB
     const unsigned long long reclaim = std::min<unsigned long long>(cache, cur);
     return size_t((limit > cur ? limit - cur : 0) + reclaim);
+#endif
 }
 inline std::atomic<long long> & stamp() { static std::atomic<long long> s{0}; return s; }
 inline std::atomic<size_t> & cached() { static std::atomic<size_t> v{0}; return v; }
@@ -90,18 +108,43 @@ inline void invalidate() { stamp().store(0); rss_stamp().store(0); }
 inline size_t available() {                                 // read at most every 100 ms
     const long long t = now_ms();
     if (t - stamp().load() < 100) return cached().load();
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    const size_t a = GlobalMemoryStatusEx(&ms) ? size_t(ms.ullAvailPhys) : size_t(0);
+#else
     size_t a = read_kb("/proc/meminfo", "MemAvailable:") * 1024;
     a = std::min(a, cgroup_headroom());
+#endif
     cached().store(a); stamp().store(t);
     return a;
 }
-inline size_t total() { static const size_t t = read_kb("/proc/meminfo", "MemTotal:") * 1024; return t; }
+inline size_t total() {
+#ifdef _WIN32
+    static const size_t t = [] {
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        return GlobalMemoryStatusEx(&ms) ? size_t(ms.ullTotalPhys) : size_t(0);
+    }();
+    return t;
+#else
+    static const size_t t = read_kb("/proc/meminfo", "MemTotal:") * 1024;
+    return t;
+#endif
+}
 // What this process holds: resident anonymous and shared memory (the pinned buffers of the driver are shared mappings). Read at most
-// every 100 ms.
+// every 100 ms. On Windows, WorkingSetSize also includes DLL and CUDA mappings (conservative vs Linux RssAnon + RssShmem).
 inline size_t process_rss() {
     const long long t = now_ms();
     if (t - rss_stamp().load() < 100) return rss_cached().load();
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = sizeof(pmc);
+    const size_t r = K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&pmc), sizeof(pmc))
+                   ? size_t(pmc.WorkingSetSize) : size_t(0);
+#else
     const size_t r = (read_kb("/proc/self/status", "RssAnon:") + read_kb("/proc/self/status", "RssShmem:")) * 1024;
+#endif
     rss_cached().store(r); rss_stamp().store(t);
     return r;
 }
@@ -178,14 +221,42 @@ struct ram_admission {
     long long stamp = 0;
 };
 inline ram_admission & admission() { static ram_admission a; return a; }
-// Count only pages not resident at the sample. Partial allocator pages are
-// conservatively charged in full; mincore does not touch the payload.
-inline size_t nonresident_bytes(void * p, size_t n) {
+inline size_t page_size() {
+#ifdef _WIN32
+    static const size_t page = [] {
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        return si.dwPageSize ? size_t(si.dwPageSize) : size_t(4096);
+    }();
+    return page;
+#else
     static const size_t page = size_t(sysconf(_SC_PAGESIZE));
+    return page;
+#endif
+}
+// Count only pages not resident at the sample. Partial allocator pages are
+// conservatively charged in full; mincore / QueryWorkingSetEx do not touch the payload.
+// On Windows, QueryWorkingSetEx.Valid reports working-set membership rather than physical RAM
+// residency (standby pages count as nonresident), which is conservative relative to Linux mincore.
+inline size_t nonresident_bytes(void * p, size_t n) {
+    const size_t page = page_size();
     const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
     const size_t prefix = std::min(n, (page - addr % page) % page);
     const size_t pages = (n - prefix) / page;
     size_t missing = n - pages * page;
+#ifdef _WIN32
+    PSAPI_WORKING_SET_EX_INFORMATION info[1024];
+    for (size_t i = 0; i < pages;) {
+        const size_t count = std::min(pages - i, size_t(1024));
+        for (size_t j = 0; j < count; ++j)
+            info[j].VirtualAddress = reinterpret_cast<void *>(addr + prefix + (i + j) * page);
+        if (!K32QueryWorkingSetEx(GetCurrentProcess(), info, DWORD(count * sizeof(info[0]))))
+            return n;
+        for (size_t j = 0; j < count; ++j)
+            if (!info[j].VirtualAttributes.Valid) missing += page;
+        i += count;
+    }
+#else
     unsigned char vec[4096];
     for (size_t i = 0; i < pages;) {
         const size_t count = std::min(pages - i, sizeof(vec));
@@ -195,6 +266,7 @@ inline size_t nonresident_bytes(void * p, size_t n) {
             if (!(vec[j] & 1)) missing += page;
         i += count;
     }
+#endif
     return missing;
 }
 // Caller holds admission().mutex. Both planning and claims use this budget.
@@ -263,6 +335,41 @@ inline std::mutex & pool_mutex() { static std::mutex m; return m; }
 inline std::vector<pooled> & pool_list() { static std::vector<pooled> v; return v; }
 inline std::atomic<size_t> & pool_bytes() { static std::atomic<size_t> n{0}; return n; }
 constexpr size_t pool_min = size_t(256) << 20;
+#ifdef _WIN32
+constexpr size_t virtual_min = size_t(64) << 10;
+inline void release_ram(void * p, size_t bytes, bool is_virtual = false) {
+    if (before_free) before_free(p, bytes);
+    auto & a = admission();
+    std::lock_guard<std::mutex> lock(a.mutex);
+    a.ordinary.erase(p);
+    if (is_virtual) VirtualFree(p, 0, MEM_RELEASE);
+    else std::free(p);
+    ram_used().fetch_sub(bytes);
+    a.stamp = 0;
+}
+inline void trim_pool() {
+    std::lock_guard<std::mutex> lock(pool_mutex());
+    for (const auto & e : pool_list()) release_ram(e.p, e.bytes, true);
+    pool_list().clear();
+    pool_bytes().store(0);
+}
+inline void * take_pooled(size_t n, size_t & bytes) {
+    if (n < pool_min) return nullptr;
+    std::lock_guard<std::mutex> lock(pool_mutex());
+    auto & v = pool_list();
+    size_t best = SIZE_MAX;
+    for (size_t i = 0; i < v.size(); ++i) if (v[i].bytes >= n && v[i].bytes <= 4 * n && (best == SIZE_MAX || v[i].bytes < v[best].bytes)) best = i;
+    if (best == SIZE_MAX) return nullptr;
+    void * p = v[best].p; bytes = v[best].bytes;
+    v.erase(v.begin() + best);
+    pool_bytes().fetch_sub(bytes);
+    if (!VirtualAlloc(p, bytes, MEM_COMMIT, PAGE_READWRITE)) {
+        release_ram(p, bytes, true);
+        return nullptr;
+    }
+    return p;
+}
+#else
 inline void release_ram(void * p, size_t bytes) {
     if (before_free) before_free(p, bytes);
     auto & a = admission();
@@ -290,6 +397,7 @@ inline void * take_pooled(size_t n, size_t & bytes) {
     pool_bytes().fetch_sub(bytes);
     return p;
 }
+#endif
 inline bool claim_evicting(size_t n) {
     if (claim(n)) return true;
     const size_t pooled_now = pool_bytes().load(), used = ram_used().load();
@@ -303,6 +411,10 @@ inline bool claim_evicting(size_t n) {
 // compacts memory synchronously with the default defrag=madvise, and the capture slows down many times over. So it is opt-in: OPTIQ_HUGEPAGES=1, for a machine with
 // /sys/kernel/mm/transparent_hugepage/defrag set to defer+madvise or with free memory to spare.
 inline void * alloc_ram(size_t n) {
+#ifdef _WIN32
+    if (n >= virtual_min) return VirtualAlloc(nullptr, n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    return std::malloc(n);
+#else
     constexpr size_t huge = size_t(2) << 20;
     static const bool want = optiq_env_bool("OPTIQ_HUGEPAGES", false);
     if (!want || n < 8 * huge) return std::malloc(n);
@@ -312,15 +424,41 @@ inline void * alloc_ram(size_t n) {
     madvise(p, n, MADV_HUGEPAGE);
 #endif
     return p;
+#endif
 }
 struct block {
     void * p = nullptr;
     size_t bytes = 0;
+#ifdef _WIN32
+    bool virtual_ram = false;
+#else
     int fd = -1;
+#endif
     bool mapped = false;
     bool trimmed = false;
     size_t tail_charge = 0;
     ~block() {
+#ifdef _WIN32
+        if (mapped) { if (p) UnmapViewOfFile(p); }
+        else if (p) {
+            if (!trimmed && virtual_ram && bytes >= pool_min) {
+                try {
+                    if (before_free) before_free(p, bytes);
+                    {
+                        auto & a = admission();
+                        std::lock_guard<std::mutex> lock(a.mutex);
+                        VirtualFree(p, bytes, MEM_DECOMMIT);
+                        a.stamp = 0;
+                    }
+                    std::lock_guard<std::mutex> lock(pool_mutex());
+                    pool_list().push_back({p, bytes});
+                    pool_bytes().fetch_add(bytes);
+                    p = nullptr;
+                } catch (...) {}
+            }
+            if (p) release_ram(p, bytes + tail_charge, virtual_ram);
+        }
+#else
         if (mapped) { if (p) munmap(p, bytes); }
         else if (p) {
             if (!trimmed && bytes >= pool_min) {
@@ -346,15 +484,37 @@ struct block {
             if (p) release_ram(p, bytes + tail_charge);
         }
         if (fd >= 0) close(fd);
+#endif
     }
     // Retire complete unused tail pages without allocating a second payload.
     // malloc still owns the virtual range; a trimmed block must never enter the pool.
     void trim_tail(size_t keep) {
         if (keep >= bytes) return;
-        const size_t page = size_t(sysconf(_SC_PAGESIZE));
+        const size_t page = page_size();
         const size_t pad = (page - (reinterpret_cast<uintptr_t>(p) + keep) % page) % page;
         if (pad >= bytes - keep) return;
         const size_t retained = keep + pad;
+#ifdef _WIN32
+        // Win32 cannot partially unmap a file view in place (remapping would move p), and sub-64 KiB
+        // blocks live on the CRT heap; both are no-ops so trimmed tails (e.g. legacy_q_backing) stay
+        // until ~block() releases the backing.
+        if (mapped || !virtual_ram) return;
+        const size_t discard = (bytes - retained) / page * page;
+        if (!discard) return;
+        if (before_free) before_free(p, bytes);
+        auto & a = admission();
+        std::lock_guard<std::mutex> lock(a.mutex);
+        if (!VirtualFree(static_cast<char *>(p) + retained, discard, MEM_DECOMMIT)) return;
+        tail_charge += bytes - retained - discard;
+        const size_t released = discard;
+        auto it = a.ordinary.find(p);
+        if (it == a.ordinary.end()) std::terminate();
+        bytes = retained;
+        it->second = retained;
+        ram_used().fetch_sub(released);
+        trimmed = true;
+        a.stamp = 0;
+#else
         if (mapped) {
             if (munmap(static_cast<char *>(p) + retained, bytes - retained) == 0) bytes = retained;
             return;
@@ -374,23 +534,90 @@ struct block {
         ram_used().fetch_sub(released);
         trimmed = true;
         a.stamp = 0;
+#endif
     }
     explicit block(size_t n, bool file = false) : bytes(n) {
         if (!file) {
             size_t pooled_bytes = 0;
-            if (void * q = take_pooled(n, pooled_bytes)) { p = q; bytes = pooled_bytes; return; }
+            if (void * q = take_pooled(n, pooled_bytes)) {
+                p = q; bytes = pooled_bytes;
+#ifdef _WIN32
+                virtual_ram = true;
+#endif
+                return;
+            }
             if (claim_evicting(n)) {
                 p = alloc_ram(n);
+#ifdef _WIN32
+                virtual_ram = (p != nullptr && n >= virtual_min);
+#endif
                 try { finish_claim(n, p != nullptr, p); }
-                catch (...) { std::free(p); p = nullptr; finish_claim(n, false); throw; }
+                catch (...) {
+#ifdef _WIN32
+                    if (p) { if (virtual_ram) VirtualFree(p, 0, MEM_RELEASE); else std::free(p); }
+#else
+                    std::free(p);
+#endif
+                    p = nullptr; finish_claim(n, false); throw;
+                }
                 if (p) return;
-                throw std::bad_alloc();
+                // The budget let the buffer in, but the system refused the
+                // memory: on Windows, the commit limit, which the budget
+                // does not read. Go on to the scratch file, as for a buffer
+                // the budget refused.
+                if (require_ram().load())
+                    throw std::runtime_error(
+                        "looped OptiQ: the system refused " +
+                        std::to_string(n) + " bytes of RAM within the "
+                        "budget; refusing scratch-file offload");
             }
         }
         if (require_ram().load()) throw std::runtime_error("looped OptiQ: RAM budget exhausted; refusing scratch-file offload");
+#ifdef _WIN32
+        const wchar_t * env = _wgetenv(L"OPTIQ_OFFLOAD_DIR");
+        const auto dir = env && *env ? std::filesystem::path(env) : std::filesystem::temp_directory_path();
+#else
         const char * env = std::getenv("OPTIQ_OFFLOAD_DIR");
         const auto dir = env && *env ? std::filesystem::path(env) : std::filesystem::temp_directory_path();
+#endif
         std::filesystem::create_directories(dir);
+#ifdef _WIN32
+        if (n > size_t(std::numeric_limits<LONGLONG>::max())) throw std::length_error("OptiQ scratch file too large");
+        static std::atomic<uint64_t> seq{0};
+        const DWORD pid = GetCurrentProcessId();
+        HANDLE hfile = INVALID_HANDLE_VALUE;
+        for (int attempt = 0; attempt < 1024; ++attempt) {
+            const uint64_t id = seq.fetch_add(1, std::memory_order_relaxed);
+            const auto wpath = (dir / ("optiq-" + std::to_string(pid) + "-" + std::to_string(id) + ".tmp")).wstring();
+            hfile = CreateFileW(wpath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+            if (hfile != INVALID_HANDLE_VALUE) break;
+            const DWORD err = GetLastError();
+            if (err != ERROR_FILE_EXISTS) throw std::system_error(int(err), std::system_category(), "create OptiQ scratch file");
+        }
+        if (hfile == INVALID_HANDLE_VALUE) throw std::runtime_error("create OptiQ scratch file: name collision limit");
+        LARGE_INTEGER li{};
+        li.QuadPart = LONGLONG(n);
+        if (!SetFilePointerEx(hfile, li, nullptr, FILE_BEGIN) || !SetEndOfFile(hfile)) {
+            const DWORD err = GetLastError();
+            CloseHandle(hfile);
+            throw std::system_error(int(err), std::system_category(), "reserve OptiQ scratch space");
+        }
+        const uint64_t n64 = uint64_t(n);
+        HANDLE hmap = CreateFileMappingW(hfile, nullptr, PAGE_READWRITE, DWORD(n64 >> 32), DWORD(n64 & 0xffffffffu), nullptr);
+        if (!hmap) {
+            const DWORD err = GetLastError();
+            CloseHandle(hfile);
+            throw std::system_error(int(err), std::system_category(), "create OptiQ scratch mapping");
+        }
+        p = MapViewOfFile(hmap, FILE_MAP_ALL_ACCESS, 0, 0, n);
+        const DWORD map_err = p ? 0 : GetLastError();
+        // The view holds kernel references to section and file; DELETE_ON_CLOSE removes the file on UnmapViewOfFile.
+        CloseHandle(hmap);
+        CloseHandle(hfile);
+        if (!p) throw std::system_error(int(map_err), std::system_category(), "map OptiQ scratch file");
+        mapped = true;
+#else
         std::string path = (dir / "optiq-XXXXXX").string();
         std::vector<char> name(path.begin(), path.end()); name.push_back(0);
         fd = mkstemp(name.data());
@@ -406,6 +633,7 @@ struct block {
         mapped = true;
         // The mapping keeps the unlinked inode alive; no descriptor per sequence.
         close(fd); fd = -1;
+#endif
     }
 };
 }
@@ -480,11 +708,17 @@ public:
 // arenas, the number that grows when threads leave fragments behind).
 inline std::string report() {
     const double gib = 1.0 / (1024.0 * 1024.0 * 1024.0);
+#ifdef _WIN32
+    const double anon = double(process_rss()) * gib;
+#else
     const double anon = double(read_kb("/proc/self/status", "RssAnon:") * 1024) * gib;
+#endif
     double in_use = 0, kept = 0;
-#if defined(__GLIBC__) && __GLIBC_PREREQ(2, 33)
+#ifdef __GLIBC__
+#if __GLIBC_PREREQ(2, 33)
     const struct mallinfo2 mi = mallinfo2();
     in_use = double(mi.uordblks) * gib; kept = double(mi.fordblks) * gib;
+#endif
 #endif
     char buf[256];
     std::snprintf(buf, sizeof(buf), "memory: resident anon %.1f GiB, buffers %.1f GiB of %.1f (pooled %.1f), malloc in use %.1f / kept free %.1f GiB, available %.1f GiB (reserve %.1f)",
@@ -538,8 +772,13 @@ inline std::string describe() {
     if (head == SIZE_MAX) std::snprintf(limit, sizeof(limit), "no cgroup limit");
     else std::snprintf(limit, sizeof(limit), "cgroup headroom %.1f GiB", double(head) * gib);
     char buf[320];
+#ifdef _WIN32
+    const size_t avail_start = available();
+#else
+    const size_t avail_start = read_kb("/proc/meminfo", "MemAvailable:") * 1024;
+#endif
     std::snprintf(buf, sizeof(buf), "memory at the start: total %.1f GiB, available %.1f GiB (%s), reserve %.1f GiB, ceiling of the process %.1f GiB, budget of the buffers %.1f GiB",
-                  double(total()) * gib, double(read_kb("/proc/meminfo", "MemAvailable:") * 1024) * gib, limit, double(reserve()) * gib,
+                  double(total()) * gib, double(avail_start) * gib, limit, double(reserve()) * gib,
                   double(ceiling()) * gib, double(optiq_storage_detail::ram_limit()) * gib);
     return buf;
 }

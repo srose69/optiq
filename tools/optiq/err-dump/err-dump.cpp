@@ -22,6 +22,9 @@
 #include "llama-model.h"
 #include "ggml.h"
 #include "ggml-backend.h"
+#ifdef _WIN32
+#include "../stage/util/optiq-env.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -30,7 +33,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifdef _WIN32
+#define strcasecmp _stricmp
+#else
 #include <strings.h>
+#endif
 #include <map>
 #include <string>
 #include <thread>
